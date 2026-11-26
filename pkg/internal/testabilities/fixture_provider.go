@@ -44,6 +44,7 @@ type ProviderFixture interface {
 	WithUTXOManagement(cfg defs.UTXOManagement) ProviderFixture
 	// WithSSEProofs makes the storage see services that push proofs over Arcade SSE.
 	WithSSEProofs() ProviderFixture
+	WithGroupCommit(cfg defs.GroupCommit) ProviderFixture
 	WithLogger(logger *slog.Logger) ProviderFixture
 
 	GORM() *storage.Provider
@@ -67,6 +68,7 @@ type providerFixture struct {
 	changeBasket           defs.ChangeBasket
 	utxoManagement         defs.UTXOManagement
 	sseProofs              bool
+	groupCommit            defs.GroupCommit
 	randomizer             wdk.Randomizer
 	services               wdk.Services
 	beefVerifierFixture    *beefVerifierFixture
@@ -127,6 +129,11 @@ func (p *providerFixture) WithChangeBasket(cfg defs.ChangeBasket) ProviderFixtur
 
 func (p *providerFixture) WithUTXOManagement(cfg defs.UTXOManagement) ProviderFixture {
 	p.utxoManagement = cfg
+	return p
+}
+
+func (p *providerFixture) WithGroupCommit(cfg defs.GroupCommit) ProviderFixture {
+	p.groupCommit = cfg
 	return p
 }
 
@@ -215,6 +222,7 @@ func (p *providerFixture) GORMWithCleanDatabase() *storage.Provider {
 		storage.WithReorg(p.reorg),
 		storage.WithChangeBasket(p.changeBasket),
 		storage.WithUTXOManagement(p.utxoManagement),
+		storage.WithGroupCommit(p.groupCommit),
 	}
 	activeStorage, err := storage.NewGORMProvider(p.network, p.storageServices(), append(options, p.providerOptions...)...)
 	p.require.NoError(err)
