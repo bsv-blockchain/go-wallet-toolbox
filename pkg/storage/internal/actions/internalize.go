@@ -88,80 +88,11 @@ func (in *internalize) Internalize(ctx context.Context, userID int, args *wdk.In
 		slog.String("description", string(args.Description)),
 	)
 
-	beef, txIDHash, err := transaction.NewBeefFromAtomicBytes(args.Tx)
+	verified, err := in.verifyInternalizeBeef(ctx, userID, args)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create atomic beef from bytes: %w", err)
+		return nil, err
 	}
-
-	in.logger.DebugContext(
-		ctx, "Verifying beef transaction",
-		logging.UserID(userID),
-		slog.String("txID", txIDHash.String()),
-		slog.String("description", string(args.Description)),
-	)
-
-	// A payer may legally omit an ancestor this storage already holds, sending it as a BRC-96
-	// txid-only entry. Restore those from our own records before anything below inspects the
-	// BEEF, so verification sees the same complete graph it would have received in full.
-	if err = in.resolveTxidOnlyAncestors(ctx, beef); err != nil {
-		return nil, fmt.Errorf("failed to resolve txid-only ancestors: %w", err)
-	}
-
-	ok, err := in.beefVerifier.VerifyBeef(ctx, beef, false)
-	if err != nil {
-		return nil, fmt.Errorf("failed to verify beef: %w", err)
-	}
-	if !ok {
-		return nil, fmt.Errorf("provided beef is not valid: %s", txutils.DescribeInvalidBEEF(beef))
-	}
-
-	// hydrate txs in beef
-	if err = txutils.HydrateBEEF(beef); err != nil {
-		return nil, fmt.Errorf("failed to hydrate beef for script verification: %w", err)
-	}
-
-	// THE ANCHORED GRAPH, CAPTURED FOR STORAGE -- see storeNewTx for why it is not args.Tx.
-	// Taken here because this is the point where beef is known complete: the omitted ancestors
-	// are back, VerifyBeef has accepted it, and HydrateBEEF has filled it in.
-	anchoredBeef, err := beef.Bytes()
-	if err != nil {
-		return nil, fmt.Errorf("failed to serialize anchored beef: %w", err)
-	}
-
-	// verify scripts for all unmined transactions in BEEF
-	for txIDHash, beefTx := range beef.Transactions {
-		// there shouldn't happen a situation when transaction will be nil in beef
-		if beefTx.Transaction == nil {
-			return nil, fmt.Errorf("failed to find raw tx inside beef, txHash: %s", txIDHash.String())
-		}
-		// skip already mined txs
-		if beefTx.Transaction.MerklePath != nil {
-			continue
-		}
-
-		var txScriptsOk bool
-		txScriptsOk, err = in.scriptsVerifier.VerifyScripts(ctx, beefTx.Transaction)
-		if err != nil {
-			return nil, fmt.Errorf("script verification failed for tx %s : %w", txIDHash, err)
-		}
-		if !txScriptsOk {
-			return nil, fmt.Errorf("scripts are not valid for tx %s", txIDHash)
-		}
-	}
-
-	tx := beef.FindAtomicTransactionByHash(txIDHash)
-	if tx == nil {
-		return nil, fmt.Errorf("atomic beef error: transaction with hash %s not found", txIDHash)
-	}
-
-	txID := txIDHash.String()
-
-	in.logger.DebugContext(
-		ctx, "BEEF verification completed successfully",
-		logging.UserID(userID),
-		slog.String("txID", txID),
-		slog.String("description", string(args.Description)),
-	)
+	beef, anchoredBeef, tx, txID := verified.beef, verified.anchoredBeef, verified.tx, verified.txID
 
 	in.logger.DebugContext(
 		ctx, "Checking for existing transaction",
