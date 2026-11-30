@@ -73,20 +73,19 @@ func TestBroadcastAtLifecycle(t *testing.T) {
 }
 
 func TestBroadcastAtResetByReorg(t *testing.T) {
-	// given: a mined tx broadcast a long time ago.
+	// given: a mined tx broadcast a long time ago, and a received one this wallet never posted.
 	db, cleanup := dbfixtures.TestDatabase(t)
 	defer cleanup()
 
 	repos := repo.NewSQLRepositories(db.DB, dbretry.NoRetry())
 
 	txID := "5555555555555555555555555555555555555555555555555555555555555555"
+	receivedTxID := "9999999999999999999999999999999999999999999999999999999999999999"
 	const blockHash = "000000000000000000000000000000000000000000000000000000000000abcd"
 	longAgo := time.Now().Add(-24 * time.Hour)
-	require.NoError(t, db.DB.Create(&models.KnownTx{
-		TxID:        txID,
-		Status:      wdk.ProvenTxStatusCompleted,
-		BlockHash:   to.Ptr(blockHash),
-		BroadcastAt: &longAgo,
+	require.NoError(t, db.DB.Create(&[]models.KnownTx{
+		{TxID: txID, Status: wdk.ProvenTxStatusCompleted, BlockHash: to.Ptr(blockHash), BroadcastAt: &longAgo},
+		{TxID: receivedTxID, Status: wdk.ProvenTxStatusCompleted, BlockHash: to.Ptr(blockHash)},
 	}).Error)
 
 	// when: its block is orphaned.
@@ -99,6 +98,12 @@ func TestBroadcastAtResetByReorg(t *testing.T) {
 	require.Equal(t, wdk.ProvenTxStatusReorg, row.Status)
 	require.NotNil(t, row.BroadcastAt)
 	assert.WithinDuration(t, time.Now(), *row.BroadcastAt, time.Minute)
+
+	// and: the received tx stays overdue, since no SSE re-proof comes for it.
+	var received models.KnownTx
+	require.NoError(t, db.DB.First(&received, "tx_id = ?", receivedTxID).Error)
+	require.Equal(t, wdk.ProvenTxStatusReorg, received.Status)
+	assert.Nil(t, received.BroadcastAt)
 }
 
 func TestFindKnownTxIDsReadyForStatusSyncCutoff(t *testing.T) {

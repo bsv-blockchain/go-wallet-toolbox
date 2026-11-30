@@ -525,9 +525,11 @@ func (s *WalletServices) StartBackgroundServices(ctx context.Context) error {
 }
 
 // BroadcastStatusEventsAvailable reports whether the primary broadcaster (Arcade) can push
-// status events and merkle proofs over SSE.
+// status events and merkle proofs for this wallet's transactions over SSE. It needs a
+// callback token: without one, broadcasts carry no X-CallbackToken and the stream is not
+// scoped to this wallet, so no proof would arrive.
 func (s *WalletServices) BroadcastStatusEventsAvailable() bool {
-	return s.arcade != nil
+	return s.arcade != nil && s.config.Arcade.CallbackToken != ""
 }
 
 // BroadcastStatusEvents streams transaction lifecycle status events pushed by the

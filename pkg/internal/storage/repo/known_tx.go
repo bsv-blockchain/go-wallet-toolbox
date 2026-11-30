@@ -988,7 +988,8 @@ func (p *KnownTx) InvalidateMerkleProofsByBlockHash(ctx context.Context, blockHa
 				"was_broadcast": true,
 				"status":        wdk.ProvenTxStatusReorg,
 				// Restart the proof wait: the re-mined proof is expected over SSE first.
-				"broadcast_at": time.Now(),
+				// NULL stays NULL: this wallet never posted the tx, so no SSE re-proof comes.
+				"broadcast_at": gorm.Expr("CASE WHEN broadcast_at IS NULL THEN broadcast_at ELSE ? END", time.Now()),
 			})
 		if res.Error != nil {
 			err = res.Error
