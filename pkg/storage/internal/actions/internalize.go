@@ -92,120 +92,9 @@ func (in *internalize) Internalize(ctx context.Context, userID int, args *wdk.In
 	if err != nil {
 		return nil, err
 	}
-	beef, anchoredBeef, tx, txID := verified.beef, verified.anchoredBeef, verified.tx, verified.txID
+	tx, txID := verified.tx, verified.txID
 
-	in.logger.DebugContext(
-		ctx, "Checking for existing transaction",
-		logging.UserID(userID),
-		slog.String("txID", txID),
-		slog.String("description", string(args.Description)),
-	)
-	var outputs []*OutputToInternalize
-	var cumulativeSatoshis satoshi.Value
-	var isMerge bool
-	var shouldBroadcast bool
-
-	err = in.uow.Do(ctx, func(txCtx context.Context, repos Providers) error {
-		var uowErr error
-		storedTx, uowErr := repos.TransactionsRepo().FindTransactionByUserIDAndTxID(txCtx, userID, txID)
-		if uowErr != nil {
-			return fmt.Errorf("failed to find transaction by userID and txID: %w", uowErr)
-		}
-
-		isMerge = storedTx != nil
-
-		if isMerge {
-			in.logger.DebugContext(
-				txCtx, "Transaction already exists - performing merge",
-				logging.UserID(userID),
-				slog.String("txID", txID),
-				slog.String("existingStatus", string(storedTx.Status)),
-				slog.String("description", string(args.Description)),
-			)
-		} else {
-			in.logger.DebugContext(
-				txCtx, "New transaction - creating fresh entry",
-				logging.UserID(userID),
-				slog.String("txID", txID),
-				slog.String("description", string(args.Description)),
-			)
-		}
-
-		if isMerge && !in.isAllowedMergeStatus(storedTx.Status) {
-			return fmt.Errorf("target transaction of internalizeAction has invalid status: %q", storedTx.Status)
-		}
-
-		in.logger.DebugContext(
-			txCtx, "Processing outputs",
-			logging.UserID(userID),
-			slog.String("txID", txID),
-			slog.Int("outputsToProcess", len(args.Outputs)),
-			slog.Bool("isMerge", isMerge),
-			slog.String("description", string(args.Description)),
-		)
-
-		outputs, cumulativeSatoshis, uowErr = in.makeOutputs(txCtx, userID, tx, args.Outputs, isMerge, repos)
-		if uowErr != nil {
-			return fmt.Errorf("failed to create new outputs: %w", uowErr)
-		}
-
-		in.logger.DebugContext(
-			txCtx, "Outputs processed successfully",
-			logging.UserID(userID),
-			slog.String("txID", txID),
-			slog.Int("processedOutputsCount", len(outputs)),
-			logging.Number("cumulativeSatoshis", cumulativeSatoshis),
-			slog.String("description", string(args.Description)),
-		)
-
-		if isMerge {
-			in.logger.DebugContext(
-				txCtx, "Upserting existing transaction",
-				logging.UserID(userID),
-				slog.String("txID", txID),
-				slog.Int("labelsCount", len(args.Labels)),
-				slog.Int("outputsCount", len(outputs)),
-				slog.String("description", string(args.Description)),
-			)
-
-			uowErr = in.upsertExistingTx(txCtx, storedTx, outputs, args.Labels, repos)
-			if uowErr != nil {
-				return fmt.Errorf("failed to upsert outputs (isMerge): %w", uowErr)
-			}
-
-			in.logger.DebugContext(
-				txCtx, "Existing transaction upserted successfully",
-				logging.UserID(userID),
-				slog.String("txID", txID),
-				slog.String("description", string(args.Description)),
-			)
-		} else {
-			in.logger.DebugContext(
-				txCtx, "Storing new transaction",
-				logging.UserID(userID),
-				slog.String("txID", txID),
-				slog.Int("labelsCount", len(args.Labels)),
-				slog.Int("outputsCount", len(outputs)),
-				logging.Number("cumulativeSatoshis", cumulativeSatoshis),
-				slog.String("description", string(args.Description)),
-			)
-
-			shouldBroadcast, uowErr = in.storeNewTx(txCtx, userID, args, anchoredBeef, txID, tx, cumulativeSatoshis, outputs, repos)
-			if uowErr != nil {
-				return fmt.Errorf("failed to store new transaction: %w", uowErr)
-			}
-
-			in.logger.DebugContext(
-				txCtx, "New transaction stored successfully",
-				logging.UserID(userID),
-				slog.String("txID", txID),
-				slog.Bool("shouldBroadcast", shouldBroadcast),
-				slog.String("description", string(args.Description)),
-			)
-		}
-
-		return nil
-	})
+	persisted, err := in.persistInternalized(ctx, userID, args, verified)
 	if err != nil {
 		return nil, err
 	}
@@ -221,45 +110,25 @@ func (in *internalize) Internalize(ctx context.Context, userID int, args *wdk.In
 		}
 	}
 
-	result := &wdk.InternalizeActionResult{
-		Accepted: true,
-		IsMerge:  isMerge,
-		TxID:     txID,
-		Satoshis: cumulativeSatoshis.Int64(),
-	}
-
 	// Broadcast unknown unproven txs immediately via ProcessAction's BackgroundBroadcast path
 	// (same post + status apply as delayed/monitor workers), matching TypeScript shareReqsWithWorld.
 	// Uses the already-verified request BEEF rather than rebuilding from KnownTx so partial/shared
 	// KnownTx rows (e.g. another user's in-flight send with incomplete raw bytes) cannot corrupt
 	// the post. Soft outcomes populate SendWithResults / NotDelayedResults; hard errors leave the
 	// tx for SendWaitingTransactions without rejecting the internalize.
-	if shouldBroadcast && in.process != nil {
-		in.logger.DebugContext(
-			ctx, "Broadcasting newly internalized unproven transaction",
-			logging.UserID(userID),
-			slog.String("txID", txID),
-		)
+	var sendWithResults []wdk.SendWithResult
+	var notDelayedResults []wdk.ReviewActionResult
+	if persisted.shouldBroadcast && in.process != nil {
+		sendWithResults, notDelayedResults = in.broadcastInternalized(ctx, userID, verified)
+	}
 
-		var reviewResults []wdk.ReviewActionResult
-		reviewResults, err = in.process.BackgroundBroadcast(ctx, beef, []string{txID})
-		if err != nil {
-			in.logger.WarnContext(
-				ctx, "broadcast after internalize failed; leaving tx for monitor retry",
-				logging.UserID(userID),
-				slog.String("txID", txID),
-				slog.String("error", err.Error()),
-			)
-			// Surface that a send was attempted so callers can observe in-flight status.
-			result.SendWithResults = []wdk.SendWithResult{{
-				TxID:   primitives.TXIDHexString(txID),
-				Status: wdk.SendWithResultStatusSending,
-			}}
-			err = nil
-		} else {
-			result.NotDelayedResults = reviewResults
-			result.SendWithResults = sendWithResultsFromReview(reviewResults)
-		}
+	result := &wdk.InternalizeActionResult{
+		Accepted:          true,
+		IsMerge:           persisted.isMerge,
+		TxID:              txID,
+		Satoshis:          persisted.satoshis.Int64(),
+		SendWithResults:   sendWithResults,
+		NotDelayedResults: notDelayedResults,
 	}
 
 	in.logger.DebugContext(
@@ -267,8 +136,8 @@ func (in *internalize) Internalize(ctx context.Context, userID int, args *wdk.In
 		logging.UserID(userID),
 		slog.String("txID", txID),
 		slog.Bool("accepted", true),
-		slog.Bool("isMerge", isMerge),
-		logging.Number("satoshis", cumulativeSatoshis),
+		slog.Bool("isMerge", persisted.isMerge),
+		logging.Number("satoshis", persisted.satoshis),
 		slog.Int("sendWithResultsCount", len(result.SendWithResults)),
 		slog.Int("notDelayedResultsCount", len(result.NotDelayedResults)),
 		slog.String("description", string(args.Description)),
