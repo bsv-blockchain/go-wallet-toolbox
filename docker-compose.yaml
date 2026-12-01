@@ -11,7 +11,7 @@ services:
       - OTEL_EXPORTER_OTLP_INSECURE=true
 
   db:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     volumes:
       - db-data:/var/lib/postgresql/data:Z
     environment:
