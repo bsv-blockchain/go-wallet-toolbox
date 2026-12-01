@@ -3,7 +3,7 @@ module github.com/bsv-blockchain/go-wallet-toolbox/hsm
 go 1.27.4
 
 require (
-	github.com/bsv-blockchain/go-sdk v1.7.8
+	github.com/bsv-blockchain/go-sdk v1.7.9
 	github.com/miekg/pkcs11 v1.1.2
 	github.com/stretchr/testify v1.12.1
 )
