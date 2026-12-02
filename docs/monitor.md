@@ -152,3 +152,23 @@ monitor:
 ```
 
 `synchronize_tx_statuses.blocks_delay` adds a separate, block-based safeguard in both modes: a proof is accepted only once the transaction has at least that many confirmations.
+
+### Where proofs come from
+
+With Arcade enabled, merkle proofs arrive on the Arcade SSE stream (`MINED` events). A chaintracks new-tip event only records the block and the local time it was first seen; it does not poll anything. The `check_for_proofs` task also records the tip it reads, so counting works without chaintracks.
+
+With Arcade, `check_for_proofs` polls the merkle path itself only for transactions still unproven after `synchronize_tx_statuses.proof_check_after_blocks` (default 2) blocks were first seen after the transaction was broadcast. The wallet keeps the newest `proof_check_after_blocks` blocks in the key-value store; a transaction is overdue when it was broadcast before the oldest of them was seen. Transactions this wallet never posted itself (e.g. internalized ones) are overdue at once, since no SSE proof will come for them. A requeue for rebroadcast and a reorg restart the wait. `0` polls every unproven transaction on each run.
+
+The wait applies only when Arcade is enabled **and** has a `callback_token`: without a token, broadcasts carry no `X-CallbackToken` and the SSE stream is not scoped to this wallet, so no proof would arrive. It also assumes the monitor consumes the stream (`monitor.WithBroadcastEventStream`); the infra server wires it. A library user who enables Arcade with a token but does not wire the stream into the monitor should set `proof_check_after_blocks: 0`, or proofs arrive about a block later than they could.
+
+Without Arcade (or without a callback token), `proof_check_after_blocks` is not used: there is no SSE proof push, so `check_for_proofs` polls every unproven transaction on each run, as before.
+
+**Behaviour change (without Arcade).** A new chaintracks tip no longer starts a proof check, so `check_for_proofs` is the only source of proofs without Arcade. Do not disable it in that setup; the server logs a warning at startup if both Arcade and `check_for_proofs` are off. A proof is now picked up on the next `check_for_proofs` run after the block is seen (60 s by default) instead of right on the new-tip event.
+
+Metrics:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `wallet.proofs.overdue_txs` | gauge | Overdue transactions found in the last `check_for_proofs` run |
+| `wallet.proofs.manual_checks_total` | counter (`result` = `found` \| `not_found` \| `error`) | Manual merkle-path checks |
+| `wallet.proofs.applied_total` | counter (`source` = `sse` \| `manual`) | Proofs applied, by where they came from |
