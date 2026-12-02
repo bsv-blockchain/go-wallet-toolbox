@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	txtestabilities "github.com/bsv-blockchain/universal-test-vectors/pkg/testabilities"
 	"github.com/stretchr/testify/require"
@@ -18,7 +19,11 @@ import (
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 )
 
-const internalizeTestUserID = 7
+const (
+	internalizeTestUserID      = 7
+	internalizeTestBlockHeight = 900_000
+	internalizeTestBlockHash   = "00000000000000000000000000000000000000000000000000000000000000ab"
+)
 
 var errInternalizeBoom = errors.New("boom")
 
@@ -52,6 +57,8 @@ type internalizeKnownTxRepo struct {
 	upserted []*entity.UpsertKnownTx
 	claimed  [][]string
 	claimErr error
+	mined    []*entity.KnownTxAsMined
+	minedErr error
 }
 
 func (r *internalizeKnownTxRepo) FindKnownTxStatuses(_ context.Context, txIDs ...string) (map[string]wdk.ProvenTxReqStatus, error) {
@@ -72,6 +79,24 @@ func (r *internalizeKnownTxRepo) UpsertKnownTx(_ context.Context, req *entity.Up
 func (r *internalizeKnownTxRepo) ClaimKnownTxsForBroadcast(_ context.Context, txIDs []string) ([]string, error) {
 	r.claimed = append(r.claimed, txIDs)
 	return nil, r.claimErr
+}
+
+func (r *internalizeKnownTxRepo) UpdateKnownTxAsMined(_ context.Context, req *entity.KnownTxAsMined) error {
+	r.mined = append(r.mined, req)
+	return r.minedErr
+}
+
+// internalizeBlockHeaders answers ChainHeaderByHeight with a header of the asked height.
+type internalizeBlockHeaders struct {
+	hash string
+	err  error
+}
+
+func (h *internalizeBlockHeaders) ChainHeaderByHeight(_ context.Context, height uint32) (*wdk.ChainBlockHeader, error) {
+	if h.err != nil {
+		return nil, h.err
+	}
+	return &wdk.ChainBlockHeader{Height: uint(height), Hash: h.hash}, nil
 }
 
 type internalizeLabelsCall struct {
@@ -167,6 +192,7 @@ type internalizeFixture struct {
 	baskets         *internalizeBasketRepo
 	outputs         *internalizeOutputRepo
 	uow             *internalizeUow
+	blockHeaders    *internalizeBlockHeaders
 }
 
 // newInternalizeFixture wires an internalize action whose verifiers accept everything, whose
@@ -183,6 +209,7 @@ func newInternalizeFixture(t *testing.T) *internalizeFixture {
 		changeBasket: &pkgentity.OutputBasket{Name: wdk.BasketNameForChange, UserID: internalizeTestUserID},
 	}
 	outputs := &internalizeOutputRepo{}
+	blockHeaders := &internalizeBlockHeaders{hash: internalizeTestBlockHash}
 	uow := &internalizeUow{providers: internalizeProviders{
 		txRepo: txRepo, knownTxRepo: knownTx, basketRepo: baskets, outputRepo: outputs,
 	}}
@@ -192,7 +219,7 @@ func newInternalizeFixture(t *testing.T) *internalizeFixture {
 	return &internalizeFixture{
 		action: newInternalizeAction(
 			logger, txRepo, baskets, knownTx, outputs, uow,
-			randomizer.NewTestRandomizer(), beefVerifier, scriptsVerifier, nil, broadcaster,
+			randomizer.NewTestRandomizer(), beefVerifier, scriptsVerifier, blockHeaders, broadcaster,
 		),
 		beefVerifier:    beefVerifier,
 		scriptsVerifier: scriptsVerifier,
@@ -201,7 +228,24 @@ func newInternalizeFixture(t *testing.T) *internalizeFixture {
 		baskets:         baskets,
 		outputs:         outputs,
 		uow:             uow,
+		blockHeaders:    blockHeaders,
 	}
+}
+
+// givenBroadcastSucceeds swaps in a broadcaster whose claim and post both succeed, reusing the
+// BackgroundBroadcast stubs from process_background_broadcast_test.go.
+func (f *internalizeFixture) givenBroadcastSucceeds(t *testing.T, txID string) *bgStubServices {
+	t.Helper()
+	rec := &callRecorder{}
+	services := &bgStubServices{rec: rec, result: newSuccessPostResult(txID)}
+	f.action.process = &process{
+		logger:      logging.NewTestLogger(t),
+		knownTxRepo: &bgSpyKnownTxRepo{rec: rec},
+		services:    services,
+		txRepo:      bgStubTxRepo{},
+		uow:         bgUow{},
+	}
+	return services
 }
 
 // givenStoredTx makes the internalized tx already exist for the user, so internalize merges.
@@ -226,6 +270,30 @@ func zeroSatoshiPaymentArgs(t *testing.T) (wdk.InternalizeActionArgs, string) {
 	args := fixtures.DefaultInternalizeActionArgs(t, wdk.WalletPaymentProtocol)
 	args.Tx = atomicBeef
 	return args, atomicSubjectTxID(t, atomicBeef)
+}
+
+// minedPaymentArgs is paymentArgs with the payment tx itself mined at internalizeTestBlockHeight,
+// in a two-tx block, so its BEEF carries a merkle path for the subject.
+func minedPaymentArgs(t *testing.T) (wdk.InternalizeActionArgs, string) {
+	t.Helper()
+	args, txID := paymentArgs(t)
+
+	beef, txIDHash, err := transaction.NewBeefFromAtomicBytes(args.Tx)
+	require.NoError(t, err)
+	tx := beef.FindAtomicTransactionByHash(txIDHash)
+	require.NotNil(t, tx)
+
+	sibling, err := chainhash.NewHashFromHex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	require.NoError(t, err)
+	isTxID := true
+	tx.MerklePath = transaction.NewMerklePath(internalizeTestBlockHeight, [][]*transaction.PathElement{{
+		{Offset: 0, Hash: txIDHash, Txid: &isTxID},
+		{Offset: 1, Hash: sibling},
+	}})
+
+	args.Tx, err = tx.AtomicBEEF(false)
+	require.NoError(t, err)
+	return args, txID
 }
 
 func atomicSubjectTxID(t *testing.T, atomicBeef []byte) string {

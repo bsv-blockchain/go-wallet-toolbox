@@ -11,6 +11,29 @@ import (
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk/primitives"
 )
 
+func TestInternalize_MalformedBeef(t *testing.T) {
+	tests := map[string][]byte{
+		"too short":       {0x01, 0x01, 0x01, 0x01},
+		"not atomic BEEF": make([]byte, 64),
+	}
+	for name, tx := range tests {
+		t.Run(name, func(t *testing.T) {
+			// given:
+			f := newInternalizeFixture(t)
+			args, _ := paymentArgs(t)
+			args.Tx = tx
+
+			// when:
+			result, err := f.action.Internalize(t.Context(), internalizeTestUserID, &args)
+
+			// then:
+			require.ErrorContains(t, err, "failed to create atomic beef from bytes")
+			assert.Nil(t, result)
+			assert.Zero(t, f.uow.calls, "nothing may be stored for malformed bytes")
+		})
+	}
+}
+
 func TestInternalize_BeefVerification(t *testing.T) {
 	tests := map[string]struct {
 		ok      bool
@@ -115,6 +138,28 @@ func TestInternalize_NewTx_BroadcastFailureIsSoft(t *testing.T) {
 	require.Len(t, f.txRepo.created, 1)
 	assert.Equal(t, wdk.TxStatusSending, f.txRepo.created[0].Status)
 	assert.Equal(t, int64(fixtures.ExpectedValueToInternalize), f.txRepo.created[0].Satoshis)
+}
+
+func TestInternalize_NewTx_SuccessfulBroadcastFillsResults(t *testing.T) {
+	// given: storage does not know the tx, and the network accepts it
+	f := newInternalizeFixture(t)
+	args, txID := paymentArgs(t)
+	services := f.givenBroadcastSucceeds(t, txID)
+
+	// when:
+	result, err := f.action.Internalize(t.Context(), internalizeTestUserID, &args)
+
+	// then: the review result is passed through and mapped to an unproven send result
+	require.NoError(t, err)
+	assert.Equal(t, []string{txID}, services.postedTxIDs)
+	require.Len(t, result.NotDelayedResults, 1)
+	assert.Equal(t, primitives.TXIDHexString(txID), result.NotDelayedResults[0].TxID)
+	assert.Equal(t, wdk.ReviewActionResultStatusSuccess, result.NotDelayedResults[0].Status)
+	assert.Equal(t, []wdk.SendWithResult{{
+		TxID:   primitives.TXIDHexString(txID),
+		Status: wdk.SendWithResultStatusUnproven,
+	}}, result.SendWithResults)
+	assert.True(t, result.Accepted)
 }
 
 func TestInternalize_NewTx_KnownStatusDecidesBroadcast(t *testing.T) {
@@ -280,6 +325,61 @@ func TestInternalize_Merge_RefusesZeroSatoshiChangeOutput(t *testing.T) {
 	require.ErrorContains(t, err, "change output with zero satoshis")
 	assert.Nil(t, result)
 	assert.Empty(t, f.outputs.saved)
+}
+
+func TestInternalize_MinedTx_UpdatesKnownTxAsMined(t *testing.T) {
+	// given:
+	f := newInternalizeFixture(t)
+	args, txID := minedPaymentArgs(t)
+
+	// when:
+	result, err := f.action.Internalize(t.Context(), internalizeTestUserID, &args)
+
+	// then: accepted without a broadcast attempt
+	require.NoError(t, err)
+	assert.True(t, result.Accepted)
+	assert.Empty(t, result.SendWithResults)
+	assert.Empty(t, f.knownTx.claimed, "a mined tx must not be broadcast")
+	assert.Empty(t, f.scriptsVerifier.checked, "scripts of a mined tx are not checked")
+
+	// and: stored as unmined/unproven
+	require.Len(t, f.knownTx.upserted, 1)
+	assert.Equal(t, wdk.ProvenTxStatusUnmined, f.knownTx.upserted[0].Status)
+	require.Len(t, f.txRepo.created, 1)
+	assert.Equal(t, wdk.TxStatusUnproven, f.txRepo.created[0].Status)
+
+	// and: the proof from the BEEF is recorded with the block's hash and the computed root
+	require.Len(t, f.knownTx.mined, 1)
+	mined := f.knownTx.mined[0]
+	assert.Equal(t, txID, mined.TxID)
+	assert.Equal(t, uint32(internalizeTestBlockHeight), mined.BlockHeight)
+	assert.Equal(t, internalizeTestBlockHash, mined.BlockHash)
+	assert.NotEmpty(t, mined.MerkleRoot)
+	assert.NotEmpty(t, mined.MerklePath)
+}
+
+func TestInternalize_MinedTx_MinedUpdateFailureIsSoft(t *testing.T) {
+	tests := map[string]func(f *internalizeFixture){
+		"block header lookup fails": func(f *internalizeFixture) { f.blockHeaders.err = errInternalizeBoom },
+		"known tx update fails":     func(f *internalizeFixture) { f.knownTx.minedErr = errInternalizeBoom },
+	}
+	for name, given := range tests {
+		t.Run(name, func(t *testing.T) {
+			// given:
+			f := newInternalizeFixture(t)
+			given(f)
+			args, txID := minedPaymentArgs(t)
+
+			// when:
+			result, err := f.action.Internalize(t.Context(), internalizeTestUserID, &args)
+
+			// then: the internalize is already committed, so it is still accepted
+			require.NoError(t, err)
+			assert.True(t, result.Accepted)
+			assert.Equal(t, txID, result.TxID)
+			require.Len(t, f.txRepo.created, 1)
+		})
+	}
 }
 
 func TestSendWithResultsFromReview(t *testing.T) {
