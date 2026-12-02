@@ -299,6 +299,23 @@ func (bb *BackgroundBroadcaster) Add(beef *transaction.Beef, txIDs []string) (ad
 	}
 }
 
+// HasSubscriber reports whether broadcast status events are delivered to anyone,
+// so callers can skip building events nobody reads.
+func (bb *BackgroundBroadcaster) HasSubscriber() bool {
+	return bb != nil && bb.txBroadcastedEvents != nil
+}
+
+// PublishTxStatuses publishes statuses on the broadcasted-tx channel, in the same
+// ordered stream as the broadcast outcomes. It is a no-op without a subscriber.
+func (bb *BackgroundBroadcaster) PublishTxStatuses(statuses []wdk.CurrentTxStatus) {
+	if !bb.HasSubscriber() {
+		return
+	}
+	for _, status := range statuses {
+		bb.txBroadcastedEvents.Publish(status)
+	}
+}
+
 // QueueStats reports the delayed-broadcast queue occupancy. It is read by the
 // metrics exporter, so it must stay allocation-free and lock-free: len/cap on a
 // buffered channel are both.

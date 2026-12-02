@@ -325,7 +325,7 @@ func TestUpdateSingleTx_WritesKnownTxBeforeTransactions(t *testing.T) {
 		knownTx := &bgOrderUowKnownTxRepo{rec: rec}
 		p := newProcess(knownTx, &bgOrderUowTxRepo{rec: rec}, &bgOrderUowUTXORepo{rec: rec})
 
-		_, _, err := p.updateSingleTx(context.Background(), txID, successResult, nil, nil, []string{txID}, "", nil)
+		_, _, _, err := p.updateSingleTx(context.Background(), txID, successResult, nil, nil, []string{txID}, "", nil)
 		require.NoError(t, err)
 
 		assert.Equal(t, []string{"known_tx", "transactions", "utxo"}, rec.snapshot())
@@ -336,7 +336,7 @@ func TestUpdateSingleTx_WritesKnownTxBeforeTransactions(t *testing.T) {
 		knownTx := &bgOrderUowKnownTxRepo{rec: rec}
 		p := newProcess(knownTx, &bgOrderUowTxRepo{rec: rec}, &bgOrderUowUTXORepo{rec: rec})
 
-		_, _, err := p.updateSingleTx(context.Background(), txID, successResult, nil, nil, []string{txID}, "", nil)
+		_, _, _, err := p.updateSingleTx(context.Background(), txID, successResult, nil, nil, []string{txID}, "", nil)
 		require.NoError(t, err)
 
 		assert.Subset(t, knownTx.skipStatusesSeen, wdk.ProvenTxReqBeyondBroadcastStageStatuses)
@@ -348,20 +348,22 @@ func TestUpdateSingleTx_WritesKnownTxBeforeTransactions(t *testing.T) {
 		rec := &callRecorder{}
 		p := newProcess(&bgOrderUowKnownTxRepo{rec: rec, skip: true}, &bgOrderUowTxRepo{rec: rec}, &bgOrderUowUTXORepo{rec: rec})
 
-		_, _, err := p.updateSingleTx(context.Background(), txID, successResult, nil, nil, []string{txID}, "", nil)
+		_, _, applied, err := p.updateSingleTx(context.Background(), txID, successResult, nil, nil, []string{txID}, "", nil)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"known_tx"}, rec.snapshot())
+		assert.False(t, applied, "a skipped known_tx write must not be reported as applied, so it is not published")
 	})
 
 	t.Run("a skipped transaction CAS keeps the known_tx transition and skips the rest", func(t *testing.T) {
 		rec := &callRecorder{}
 		p := newProcess(&bgOrderUowKnownTxRepo{rec: rec}, &bgOrderUowTxRepo{rec: rec, skip: true}, &bgOrderUowUTXORepo{rec: rec})
 
-		_, _, err := p.updateSingleTx(context.Background(), txID, successResult, nil, nil, []string{txID}, "", nil)
+		_, _, applied, err := p.updateSingleTx(context.Background(), txID, successResult, nil, nil, []string{txID}, "", nil)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"known_tx", "transactions"}, rec.snapshot())
+		assert.True(t, applied, "the known_tx transition happened, so the result is still published")
 	})
 }
 

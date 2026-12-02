@@ -21,8 +21,8 @@ type MonitoredStorage interface {
 	ProcessNewTip(ctx context.Context, height uint32, hash string) error
 
 	// ProcessExternalTxStatusUpdate applies a broadcaster-pushed lifecycle update
-	// (e.g. from the Arcade SSE stream).
-	ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent) ([]wdk.TxSynchronizedStatus, error)
+	// (e.g. from the Arcade SSE stream). Known=false means the tx is not in this storage.
+	ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent) (*wdk.ExternalTxStatusUpdateResult, error)
 
 	// GetKeyValue / SetKeyValue expose the key_value table for small instance state
 	// (e.g. the SSE replay cursor).

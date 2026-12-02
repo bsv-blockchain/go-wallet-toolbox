@@ -2,13 +2,16 @@ package monitor
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 )
 
@@ -138,10 +141,10 @@ func (d *Daemon) handleBroadcastEvents(ctx context.Context, streamer BroadcastEv
 // are logged and swallowed: replaying an event is safe, and the polling tasks
 // are the safety net.
 func (d *Daemon) applyBroadcastEvent(ctx context.Context, ev wdk.BroadcastStatusEvent) {
-	var results []wdk.TxSynchronizedStatus
+	var result *wdk.ExternalTxStatusUpdateResult
 	var err error
 	for range broadcastApplyDeadlockAttempts {
-		results, err = d.storage.ProcessExternalTxStatusUpdate(ctx, ev)
+		result, err = d.storage.ProcessExternalTxStatusUpdate(ctx, ev)
 		if err == nil || !strings.Contains(err.Error(), "deadlock detected") {
 			break
 		}
@@ -155,7 +158,67 @@ func (d *Daemon) applyBroadcastEvent(ctx context.Context, ev wdk.BroadcastStatus
 		)
 		return
 	}
-	d.sendProvenEvents(results)
+	if result == nil || !result.Known {
+		return
+	}
+
+	d.broadcasterStatusEvents.Publish(d.broadcasterTxStatus(ctx, ev, result))
+
+	// The stream advanced the tx out of unsent/sending, so its POST result has not been
+	// applied (e.g. the POST failed or is still in flight). That result is skipped and not
+	// published when it lands, so "broadcasted" is reported here, on the same channel the
+	// broadcast path uses. Everything else (mined, double spend, requeue) is a proof-side
+	// update.
+	broadcasted, proven := splitBroadcasted(result.Synchronized)
+	d.publishTxStatuses(d.txBroadcastedEvents, broadcasted)
+	d.publishTxStatuses(d.txProvenEvents, proven)
+}
+
+// broadcasterTxStatus converts a stream event for a known tx into the event published on
+// the broadcaster status channel.
+func (d *Daemon) broadcasterTxStatus(ctx context.Context, ev wdk.BroadcastStatusEvent, result *wdk.ExternalTxStatusUpdateResult) wdk.CurrentTxStatus {
+	msg := wdk.CurrentTxStatus{
+		TxID:        ev.TxID,
+		Status:      ev.StandardizedStatus(),
+		BlockHash:   ev.BlockHash,
+		BlockHeight: ev.BlockHeight,
+		Reference:   result.Reference,
+		Labels:      result.Labels,
+	}
+
+	if ev.MerklePath != "" {
+		merklePath, err := transaction.NewMerklePathFromHex(ev.MerklePath)
+		if err == nil {
+			msg.MerklePath = merklePath
+			msg.MerkleRoot, err = merklePath.ComputeRootHex(&ev.TxID)
+		}
+		if err != nil {
+			// The status is still worth delivering; the proven channel carries the verified proof.
+			d.logger.WarnContext(ctx, "Invalid merkle path on broadcast status event, publishing without it",
+				slog.String("txID", ev.TxID), slog.String("status", ev.Status), slog.Any("error", err))
+			msg.MerklePath, msg.MerkleRoot = nil, ""
+		}
+	}
+
+	if ev.ExtraInfo != "" || len(ev.CompetingTxs) > 0 {
+		msg.Error = &wdk.CurrentTxError{CompetingTxs: ev.CompetingTxs}
+		if ev.ExtraInfo != "" {
+			msg.Error.Errors = map[string]error{defs.ArcadeServiceName: errors.New(ev.ExtraInfo)}
+		}
+	}
+
+	return msg
+}
+
+func splitBroadcasted(results []wdk.TxSynchronizedStatus) (broadcasted, other []wdk.TxSynchronizedStatus) {
+	for _, res := range results {
+		if res.Status.ToStandardizedStatus() == wdk.TxUpdateStatusBroadcasted {
+			broadcasted = append(broadcasted, res)
+		} else {
+			other = append(other, res)
+		}
+	}
+	return broadcasted, other
 }
 
 // applyBroadcastEventBatch applies a batch of SSE events with bounded

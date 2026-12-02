@@ -43,6 +43,10 @@ type MockStorage struct {
 	GetKeyValueCalled                   atomic.Int64
 	SetKeyValueCalled                   atomic.Int64
 
+	// ExternalTxStatusResult, when set, decides what ProcessExternalTxStatusUpdate
+	// returns for an event (nil result = tx unknown to storage).
+	ExternalTxStatusResult func(ev wdk.BroadcastStatusEvent) *wdk.ExternalTxStatusUpdateResult
+
 	mu             sync.Mutex
 	keyValues      map[string][]byte
 	externalEvents []wdk.BroadcastStatusEvent
@@ -79,7 +83,7 @@ func (m *MockStorage) ProcessNewTip(_ context.Context, _ uint32, _ string) error
 	return nil
 }
 
-func (m *MockStorage) ProcessExternalTxStatusUpdate(_ context.Context, ev wdk.BroadcastStatusEvent) ([]wdk.TxSynchronizedStatus, error) {
+func (m *MockStorage) ProcessExternalTxStatusUpdate(_ context.Context, ev wdk.BroadcastStatusEvent) (*wdk.ExternalTxStatusUpdateResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.externalEvents = append(m.externalEvents, ev)
@@ -90,7 +94,10 @@ func (m *MockStorage) ProcessExternalTxStatusUpdate(_ context.Context, ev wdk.Br
 	// append let the counter hit N while the Nth event was not yet recorded.
 	m.ProcessExternalTxStatusUpdateCalled.Add(1)
 
-	return nil, nil
+	if m.ExternalTxStatusResult == nil {
+		return nil, nil
+	}
+	return m.ExternalTxStatusResult(ev), nil
 }
 
 // ExternalEvents returns the external status events received so far (in order).
