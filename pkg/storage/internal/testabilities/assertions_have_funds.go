@@ -92,7 +92,7 @@ func (t *thenFundsAssertion) canReserveSatoshis(amount uint64, delayed bool) boo
 
 	result, err := t.activeStorage.CreateAction(
 		t.Context(),
-		testusers.Alice.AuthID(),
+		t.sender.AuthID(),
 		args,
 	)
 	if err != nil {
@@ -100,7 +100,7 @@ func (t *thenFundsAssertion) canReserveSatoshis(amount uint64, delayed bool) boo
 		return false
 	}
 
-	abortResult, err := t.activeStorage.AbortAction(t.Context(), testusers.Alice.AuthID(), wdk.AbortActionArgs{
+	abortResult, err := t.activeStorage.AbortAction(t.Context(), t.sender.AuthID(), wdk.AbortActionArgs{
 		Reference: primitives.Base64String(result.Reference),
 	})
 	require.NoError(t, err)

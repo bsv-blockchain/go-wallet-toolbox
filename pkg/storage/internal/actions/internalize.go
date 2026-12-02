@@ -323,11 +323,12 @@ func (in *internalize) storeNewTx(
 		// A requeued tx that a broadcaster accepted again is 'unmined' but stays 'sending'
 		// until the network is seen to have it (see demoteToSending in the KnownTx repo).
 		// For such a tx 'unmined' is not network acceptance, so this user's copy must not
-		// become fundable 'unproven' either.
+		// become fundable 'unproven' either. Once evidence has promoted the existing
+		// copies, a new one is 'unproven' like them.
 		if alreadySent && !isMined && existingStatus != wdk.ProvenTxStatusCompleted {
-			awaitingEvidence, err = repos.KnownTxRepo().IsRequeuedForRebroadcast(ctx, txID)
+			awaitingEvidence, err = repos.KnownTxRepo().IsAwaitingNetworkEvidence(ctx, txID)
 			if err != nil {
-				return false, fmt.Errorf("failed to check whether known tx was requeued: %w", err)
+				return false, fmt.Errorf("failed to check whether known tx awaits network evidence: %w", err)
 			}
 		}
 	}

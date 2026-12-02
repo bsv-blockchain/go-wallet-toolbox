@@ -97,6 +97,11 @@ type KnownTxRepo interface {
 	// after a broadcast at least once (rebroadcast_attempts > 0). Such a tx, and its
 	// change, stay 'sending' until there is network evidence for it.
 	IsRequeuedForRebroadcast(ctx context.Context, txID string) (bool, error)
+	// IsAwaitingNetworkEvidence reports whether the tx was requeued and no network evidence
+	// has promoted it since: an existing user's copy is still 'sending' and none is
+	// 'unproven' or 'completed'. Unlike IsRequeuedForRebroadcast it turns false once
+	// evidence arrives.
+	IsAwaitingNetworkEvidence(ctx context.Context, txID string) (bool, error)
 	// PromoteRequeuedTxOnNetworkEvidence moves a requeued tx that is back in flight from
 	// 'sending' to 'unproven', with its change, once the network is seen to have it.
 	// applied=false for a tx that was never requeued or is not 'sending'.

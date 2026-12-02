@@ -128,7 +128,7 @@ func TestInternalize_NewTx_KnownStatusDecidesBroadcast(t *testing.T) {
 		"already accepted by the network": {
 			known: wdk.ProvenTxStatusUnmined, wantKnownTx: wdk.ProvenTxStatusUnmined, wantTxStatus: wdk.TxStatusUnproven,
 		},
-		"requeued and back in flight, no network evidence yet": {
+		"requeued, back in flight, awaiting network evidence": {
 			known: wdk.ProvenTxStatusUnmined, requeued: true, wantKnownTx: wdk.ProvenTxStatusUnmined, wantTxStatus: wdk.TxStatusSending,
 		},
 		"already completed": {

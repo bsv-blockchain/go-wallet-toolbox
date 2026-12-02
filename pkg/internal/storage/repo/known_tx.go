@@ -918,6 +918,39 @@ func (p *KnownTx) IsRequeuedForRebroadcast(ctx context.Context, txID string) (bo
 	return isRequeuedForRebroadcast(p.db.WithContext(ctx), txID)
 }
 
+// IsAwaitingNetworkEvidence reports whether the tx was requeued for rebroadcast and
+// has not been promoted since: rebroadcast_attempts > 0, at least one user's
+// Transaction for it is still 'sending', and none is 'unproven' or 'completed'.
+//
+// rebroadcast_attempts is never reset, so on its own it means "was requeued at some
+// point". demoteToSending and PromoteRequeuedTxOnNetworkEvidence move every user's
+// copy together, so the state of the existing copies tells whether evidence has
+// arrived since the last requeue.
+func (p *KnownTx) IsAwaitingNetworkEvidence(ctx context.Context, txID string) (bool, error) {
+	db := p.db.WithContext(ctx)
+	requeued, err := isRequeuedForRebroadcast(db, txID)
+	if err != nil || !requeued {
+		return false, err
+	}
+
+	var counts struct {
+		Sending  int64
+		Promoted int64
+	}
+	err = db.Model(&models.Transaction{}).
+		Select(
+			"COUNT(CASE WHEN status = ? THEN 1 END) AS sending, COUNT(CASE WHEN status IN ? THEN 1 END) AS promoted",
+			wdk.TxStatusSending,
+			[]wdk.TxStatus{wdk.TxStatusUnproven, wdk.TxStatusCompleted},
+		).
+		Where("tx_id = ?", txID).
+		Scan(&counts).Error
+	if err != nil {
+		return false, fmt.Errorf("failed to read transaction states of %s: %w", txID, err)
+	}
+	return counts.Sending > 0 && counts.Promoted == 0, nil
+}
+
 // PromoteRequeuedTxOnNetworkEvidence moves a requeued tx that is already back in
 // flight (KnownTx unmined after a rebroadcast) from 'sending' to 'unproven', and its
 // change with it, once there is network evidence for it. A no-op (applied=false) for

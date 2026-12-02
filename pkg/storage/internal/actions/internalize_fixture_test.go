@@ -65,7 +65,7 @@ func (r *internalizeKnownTxRepo) FindKnownTxStatuses(_ context.Context, txIDs ..
 	return found, nil
 }
 
-func (r *internalizeKnownTxRepo) IsRequeuedForRebroadcast(_ context.Context, txID string) (bool, error) {
+func (r *internalizeKnownTxRepo) IsAwaitingNetworkEvidence(_ context.Context, txID string) (bool, error) {
 	return r.requeued[txID], nil
 }
 
