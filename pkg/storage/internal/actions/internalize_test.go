@@ -120,12 +120,16 @@ func TestInternalize_NewTx_BroadcastFailureIsSoft(t *testing.T) {
 func TestInternalize_NewTx_KnownStatusDecidesBroadcast(t *testing.T) {
 	tests := map[string]struct {
 		known         wdk.ProvenTxReqStatus
+		requeued      bool
 		wantKnownTx   wdk.ProvenTxReqStatus
 		wantTxStatus  wdk.TxStatus
 		wantBroadcast bool
 	}{
 		"already accepted by the network": {
 			known: wdk.ProvenTxStatusUnmined, wantKnownTx: wdk.ProvenTxStatusUnmined, wantTxStatus: wdk.TxStatusUnproven,
+		},
+		"requeued and back in flight, no network evidence yet": {
+			known: wdk.ProvenTxStatusUnmined, requeued: true, wantKnownTx: wdk.ProvenTxStatusUnmined, wantTxStatus: wdk.TxStatusSending,
 		},
 		"already completed": {
 			known: wdk.ProvenTxStatusCompleted, wantKnownTx: wdk.ProvenTxStatusUnmined, wantTxStatus: wdk.TxStatusUnproven,
@@ -144,6 +148,7 @@ func TestInternalize_NewTx_KnownStatusDecidesBroadcast(t *testing.T) {
 			f := newInternalizeFixture(t)
 			args, txID := paymentArgs(t)
 			f.knownTx.statuses[txID] = test.known
+			f.knownTx.requeued = map[string]bool{txID: test.requeued}
 
 			// when:
 			result, err := f.action.Internalize(t.Context(), internalizeTestUserID, &args)

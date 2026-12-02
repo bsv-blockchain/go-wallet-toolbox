@@ -315,9 +315,20 @@ func (in *internalize) storeNewTx(
 	}
 
 	alreadySent := false
+	awaitingEvidence := false
 	if existingStatus, ok := statuses[txID]; ok {
 		if existingStatus.AlreadySent() {
 			alreadySent = true
+		}
+		// A requeued tx that a broadcaster accepted again is 'unmined' but stays 'sending'
+		// until the network is seen to have it (see demoteToSending in the KnownTx repo).
+		// For such a tx 'unmined' is not network acceptance, so this user's copy must not
+		// become fundable 'unproven' either.
+		if alreadySent && !isMined && existingStatus != wdk.ProvenTxStatusCompleted {
+			awaitingEvidence, err = repos.KnownTxRepo().IsRequeuedForRebroadcast(ctx, txID)
+			if err != nil {
+				return false, fmt.Errorf("failed to check whether known tx was requeued: %w", err)
+			}
 		}
 	}
 
@@ -332,6 +343,13 @@ func (in *internalize) storeNewTx(
 		txStatus = wdk.TxStatusUnproven
 		utxoStatus = wdk.UTXOStatusUnproven
 		shouldBroadcast = false
+		if awaitingEvidence {
+			// Already back in flight, so keep tracking it ('unmined', no new broadcast), but
+			// leave it 'sending': network evidence or a proof promotes every user's copy
+			// (PromoteRequeuedTxOnNetworkEvidence, UpdateKnownTxAsMined).
+			txStatus = wdk.TxStatusSending
+			utxoStatus = wdk.UTXOStatusSending
+		}
 	} else if existingStatus, ok := statuses[txID]; ok && existingStatus.IsInFlight() {
 		// KnownTx already tracked as in-flight by another user/path — do not re-broadcast.
 		shouldBroadcast = false

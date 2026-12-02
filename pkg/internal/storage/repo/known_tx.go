@@ -843,17 +843,22 @@ func (p *KnownTx) RequeueKnownTxForRebroadcast(ctx context.Context, txID string,
 // CreateAction, so new transactions kept building on a branch the network would
 // never accept, each inheriting the rejection.
 //
-// BOTH the Transactions and the UserUTXOs move, because every path that (re)creates a
-// UTXO derives its tier from Transaction.status (createUTXOsFromOutputs via
-// ToUTXOStatus: abort, the fail_abandoned sweep, unfail, a repeated broadcast of an
-// already-sent tx; and sync's utxoStatusByTxStatus). Demoting only the UTXO rows would
-// be undone by the next of those.
+// BOTH the Transactions and the UserUTXOs move, because the paths that (re)create a
+// UTXO for an existing Transaction derive its tier from Transaction.status
+// (createUTXOsFromOutputs via ToUTXOStatus: abort, the fail_abandoned sweep, unfail, a
+// repeated broadcast of an already-sent tx; and sync's utxoStatusByTxStatus). Demoting
+// only the UTXO rows would be undone by the next of those.
 //
 // The tx stays 'sending' until there is network evidence: AdvanceKnownTxToBroadcasted
 // and the broadcast flow do not promote a requeued tx (isRequeuedForRebroadcast) on a
 // bare POST acceptance or RECEIVED / SENT_TO_NETWORK / ACCEPTED_BY_NETWORK; a SEEN_*
 // or STUMP_PROCESSING event, a WhatsOnChain hit, or a proof does
-// (PromoteRequeuedTxOnNetworkEvidence, UpdateKnownTxAsMined).
+// (PromoteRequeuedTxOnNetworkEvidence, UpdateKnownTxAsMined). Internalize, which
+// derives a new user's tier from the KnownTx status instead, applies the same rule:
+// it does not treat 'unmined' as network acceptance for a requeued tx (storeNewTx).
+//
+// Only this tx's own outputs move. Descendants built on its change before the requeue
+// keep their tier until each is rejected or requeued itself.
 //
 // 'sending' keeps the change out of non-delayed funding in the privacy strategy
 // (FindNotReservedUTXOsForUpdate includes it only for delayed broadcasts, which
@@ -940,7 +945,7 @@ func (p *KnownTx) PromoteRequeuedTxOnNetworkEvidence(ctx context.Context, txID s
 		}
 		applied = true
 
-		if txErr = createUTXOsForSpendableOutputsByTxID(ctx, genquery.Use(tx), txID); txErr != nil {
+		if txErr = createUTXOsForSpendableOutputsByTxID(ctx, p.query.BindTx(tx), txID); txErr != nil {
 			return fmt.Errorf("failed to make outputs spendable: %w", txErr)
 		}
 

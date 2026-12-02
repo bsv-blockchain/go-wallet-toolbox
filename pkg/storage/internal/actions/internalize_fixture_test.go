@@ -49,6 +49,7 @@ type internalizeKnownTxRepo struct {
 	KnownTxRepo // embed interface; unimplemented methods panic if unexpectedly called
 
 	statuses map[string]wdk.ProvenTxReqStatus
+	requeued map[string]bool
 	upserted []*entity.UpsertKnownTx
 	claimed  [][]string
 	claimErr error
@@ -62,6 +63,10 @@ func (r *internalizeKnownTxRepo) FindKnownTxStatuses(_ context.Context, txIDs ..
 		}
 	}
 	return found, nil
+}
+
+func (r *internalizeKnownTxRepo) IsRequeuedForRebroadcast(_ context.Context, txID string) (bool, error) {
+	return r.requeued[txID], nil
 }
 
 func (r *internalizeKnownTxRepo) UpsertKnownTx(_ context.Context, req *entity.UpsertKnownTx, _ history.Builder) error {

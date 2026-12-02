@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/fixtures"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/fixtures/testusers"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/randomizer"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/storage/internal/testabilities"
@@ -153,4 +154,78 @@ func TestNeverRequeuedTxIsPromotedOnReceivedEvent(t *testing.T) {
 	thenDBState.ChangeUTXOsOfTx(testusers.Alice, txID).AllWithStatus(wdk.UTXOStatusUnproven)
 	testabilities.ThenFunds(t, testusers.Alice, activeStorage).
 		ShouldBeAbleToReserveSatoshis(requeuedChangeSpend)
+}
+
+// Another user internalizing a requeued tx while it is back in flight (KnownTx
+// 'unmined' after an accepted rebroadcast, no network evidence yet) must not get
+// fundable 'unproven' outputs on it: 'unmined' is not network acceptance for a
+// requeued tx. Evidence promotes that user's copy along with the sender's.
+func TestInternalizeOfRequeuedTxInFlightStaysSendingUntilEvidence(t *testing.T) {
+	// given:
+	given, cleanup := testabilities.Given(t)
+	defer cleanup()
+	activeStorage := given.Provider().
+		WithRandomizer(randomizer.NewTestRandomizer()).
+		GORM()
+
+	_, signedTx := given.Action(activeStorage).
+		WithSatoshisToInternalize(requeuedChangeTopUp).
+		Processed()
+	txID := signedTx.TxID().String()
+	beef, err := activeStorage.GetBeefForTransaction(t.Context(), txID, wdk.StorageGetBeefOptions{})
+	require.NoError(t, err)
+	atomicBEEF, err := beef.AtomicBytes(signedTx.TxID())
+	require.NoError(t, err)
+
+	// and: a REJECTED event without evidence requeued it:
+	given.Provider().WhatsOnChain().WillRespondOnTxStatusNotFound()
+	_, err = activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+		TxID:   txID,
+		Status: rejectedStatus,
+	})
+	require.NoError(t, err)
+
+	// and: it was rebroadcast and accepted, so it is back in flight but still 'sending':
+	_, err = activeStorage.SendWaitingTransactions(t.Context(), -time.Minute)
+	require.NoError(t, err)
+	thenDBState := testabilities.ThenDBState(t, activeStorage)
+	thenDBState.HasKnownTX(txID).WithStatus(wdk.ProvenTxStatusUnmined).WithRebroadcastAttempts(1)
+
+	// when: Bob internalizes a payment from it:
+	result, err := activeStorage.InternalizeAction(t.Context(), testusers.Bob.AuthID(), wdk.InternalizeActionArgs{
+		Tx: atomicBEEF,
+		Outputs: []*wdk.InternalizeOutput{{
+			OutputIndex: 0,
+			Protocol:    wdk.WalletPaymentProtocol,
+			PaymentRemittance: &wdk.WalletPayment{
+				DerivationPrefix:  fixtures.DerivationPrefix,
+				DerivationSuffix:  fixtures.DerivationSuffix,
+				SenderIdentityKey: fixtures.UserIdentityKeyHex,
+			},
+		}},
+		Description: "payment from a requeued tx",
+	})
+
+	// then: it is tracked, not rebroadcast, and Bob's copy is 'sending' and unfundable:
+	require.NoError(t, err)
+	require.True(t, result.Accepted)
+	require.Empty(t, result.SendWithResults)
+	thenDBState.HasKnownTX(txID).WithStatus(wdk.ProvenTxStatusUnmined).WithRebroadcastAttempts(1)
+	thenDBState.HasUserTransactionByTxID(testusers.Bob, txID).WithStatus(wdk.TxStatusSending)
+	thenDBState.ChangeUTXOsOfTx(testusers.Bob, txID).AllWithStatus(wdk.UTXOStatusSending)
+	bobFunds := testabilities.ThenFunds(t, testusers.Bob, activeStorage)
+	bobFunds.ShouldNotBeAbleToReserveSatoshis(requeuedChangeSpend)
+
+	// when: the network is seen to have the tx:
+	_, err = activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+		TxID:   txID,
+		Status: "SEEN_ON_NETWORK",
+	})
+	require.NoError(t, err)
+
+	// then: both users' copies are 'unproven' and Bob can fund from his:
+	thenDBState.HasUserTransactionByTxID(testusers.Alice, txID).WithStatus(wdk.TxStatusUnproven)
+	thenDBState.HasUserTransactionByTxID(testusers.Bob, txID).WithStatus(wdk.TxStatusUnproven)
+	thenDBState.ChangeUTXOsOfTx(testusers.Bob, txID).AllWithStatus(wdk.UTXOStatusUnproven)
+	bobFunds.ShouldBeAbleToReserveSatoshis(requeuedChangeSpend)
 }
