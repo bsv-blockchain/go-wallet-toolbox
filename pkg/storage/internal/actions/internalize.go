@@ -226,50 +226,80 @@ func (in *internalize) upsertExistingTx(ctx context.Context, existingTx *pkgenti
 		return fmt.Errorf("failed to replace labels for existing transaction: %w", err)
 	}
 
-	outputsToInternalize := make([]*pkgentity.Output, 0, len(outputs))
-	for _, toInternalize := range outputs {
-		outputID := optional.OfPtr(toInternalize.existingOutputID).OrZeroValue() // Zero means it's a new output
-
-		var output *pkgentity.Output
-		output, err = toInternalize.ToOutput(outputID, existingTx.UserID, existingTx.ID)
-		if err != nil {
-			return fmt.Errorf("failed to convert output-to-internalize spec to entity: %w", err)
-		}
-
-		if output.Spendable && output.Change {
-			if is.EmptyString(output.BasketName) {
-				return fmt.Errorf("basket not provided for change output")
-			}
-
-			if output.Satoshis == 0 {
-				return fmt.Errorf("change output with zero satoshis")
-			}
-			var sats uint64
-			sats, err = satoshi.Value(output.Satoshis).UInt64()
-			if err != nil {
-				return fmt.Errorf("failed to convert satoshis to uint64: %w", err)
-			}
-
-			var utxoStatus wdk.UTXOStatus
-			utxoStatus, err = in.utxoStatusByTxStatusForMerge(existingTx.Status)
-			if err != nil {
-				return fmt.Errorf("failed to get UTXO status by transaction status: %w", err)
-			}
-
-			output.UserUTXO = &pkgentity.UserUTXO{
-				UserID:             output.UserID,
-				Satoshis:           sats,
-				EstimatedInputSize: txutils.EstimatedInputSizeByType(wdk.OutputType(output.Type)),
-				Status:             utxoStatus,
-			}
-		}
-
-		outputsToInternalize = append(outputsToInternalize, output)
+	outputsToInternalize, err := in.mergeOutputEntities(existingTx, outputs)
+	if err != nil {
+		return err
 	}
 
 	// Ensure baskets exist before saving outputs (matching TS findOrInsertOutputBasket behavior)
+	if err = ensureBaskets(ctx, existingTx.UserID, outputsToInternalize, repos); err != nil {
+		return err
+	}
+
+	err = repos.OutputRepo().SaveOutputs(ctx, outputsToInternalize)
+	if err != nil {
+		return fmt.Errorf("failed to save output: %w", err)
+	}
+
+	return nil
+}
+
+// mergeOutputEntities converts the outputs to internalize into entities of the existing tx. A
+// spendable change output also gets the user UTXO it will be spent from.
+func (in *internalize) mergeOutputEntities(existingTx *pkgentity.Transaction, outputs []*OutputToInternalize) ([]*pkgentity.Output, error) {
+	entities := make([]*pkgentity.Output, 0, len(outputs))
+	for _, toInternalize := range outputs {
+		outputID := optional.OfPtr(toInternalize.existingOutputID).OrZeroValue() // Zero means it's a new output
+
+		output, err := toInternalize.ToOutput(outputID, existingTx.UserID, existingTx.ID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to convert output-to-internalize spec to entity: %w", err)
+		}
+
+		if output.Spendable && output.Change {
+			output.UserUTXO, err = in.changeUTXOForMerge(output, existingTx.Status)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		entities = append(entities, output)
+	}
+	return entities, nil
+}
+
+// changeUTXOForMerge builds the user UTXO of a change output merged into a tx with txStatus.
+func (in *internalize) changeUTXOForMerge(output *pkgentity.Output, txStatus wdk.TxStatus) (*pkgentity.UserUTXO, error) {
+	if is.EmptyString(output.BasketName) {
+		return nil, fmt.Errorf("basket not provided for change output")
+	}
+
+	if output.Satoshis == 0 {
+		return nil, fmt.Errorf("change output with zero satoshis")
+	}
+	sats, err := satoshi.Value(output.Satoshis).UInt64()
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert satoshis to uint64: %w", err)
+	}
+
+	utxoStatus, err := in.utxoStatusByTxStatusForMerge(txStatus)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get UTXO status by transaction status: %w", err)
+	}
+
+	return &pkgentity.UserUTXO{
+		UserID:             output.UserID,
+		Satoshis:           sats,
+		EstimatedInputSize: txutils.EstimatedInputSizeByType(wdk.OutputType(output.Type)),
+		Status:             utxoStatus,
+	}, nil
+}
+
+// ensureBaskets creates every basket the outputs are assigned to that the user does not have yet,
+// once per basket name.
+func ensureBaskets(ctx context.Context, userID int, outputs []*pkgentity.Output, repos Providers) error {
 	seen := make(map[string]bool)
-	for _, output := range outputsToInternalize {
+	for _, output := range outputs {
 		if output.BasketName == nil {
 			continue
 		}
@@ -278,16 +308,10 @@ func (in *internalize) upsertExistingTx(ctx context.Context, existingTx *pkgenti
 			continue
 		}
 		seen[name] = true
-		if basketErr := repos.BasketRepo().FindOrCreateBasket(ctx, existingTx.UserID, name); basketErr != nil {
-			return fmt.Errorf("failed to ensure basket %q exists: %w", name, basketErr)
+		if err := repos.BasketRepo().FindOrCreateBasket(ctx, userID, name); err != nil {
+			return fmt.Errorf("failed to ensure basket %q exists: %w", name, err)
 		}
 	}
-
-	err = repos.OutputRepo().SaveOutputs(ctx, outputsToInternalize)
-	if err != nil {
-		return fmt.Errorf("failed to save output: %w", err)
-	}
-
 	return nil
 }
 
