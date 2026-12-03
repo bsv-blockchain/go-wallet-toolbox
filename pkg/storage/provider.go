@@ -111,7 +111,7 @@ var _ wdk.WalletStorageProvider = (*Provider)(nil)
 // mainnet miners reject transactions that pay no fee.
 func warnIfZeroFeeOnMainnet(log *slog.Logger, chain defs.BSVNetwork, feeModel defs.FeeModel) {
 	if chain == defs.NetworkMainnet && feeModel.Value == 0 {
-		log.Warn("fee model is 0 sat/kb on mainnet; miners will reject these transactions",
+		logging.DefaultIfNil(log).Warn("fee model is 0 sat/kb on mainnet; miners will reject these transactions",
 			slog.String("network", string(chain)))
 	}
 }

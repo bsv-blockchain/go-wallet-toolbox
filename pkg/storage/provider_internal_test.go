@@ -37,3 +37,9 @@ func TestWarnIfZeroFeeOnMainnet(t *testing.T) {
 		})
 	}
 }
+
+func TestWarnIfZeroFeeOnMainnetNilLogger(t *testing.T) {
+	assert.NotPanics(t, func() {
+		warnIfZeroFeeOnMainnet(nil, defs.NetworkMainnet, defs.FeeModel{Type: defs.SatPerKB, Value: 0})
+	})
+}
