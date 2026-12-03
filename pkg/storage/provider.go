@@ -202,6 +202,7 @@ func NewGORMProvider(chain defs.BSVNetwork, services wdk.Services, opts ...Provi
 
 	p.unregisterBroadcasterGauges, err = metrics.RegisterBroadcasterQueueGauges(p.actions.BroadcasterQueueStats)
 	if err != nil {
+		p.closeGroupCommit()
 		return nil, fmt.Errorf("failed to register broadcaster queue gauges: %w", err)
 	}
 
@@ -214,11 +215,22 @@ func NewGORMProvider(chain defs.BSVNetwork, services wdk.Services, opts ...Provi
 			FanoutFeeOverhead: 0.15,
 		}, p.poolSnapshot)
 		if err != nil {
+			p.closeGroupCommit()
 			return nil, fmt.Errorf("failed to register pool gauges: %w", err)
 		}
 	}
 
 	return p, nil
+}
+
+// closeGroupCommit stops the committer's workers when NewGORMProvider fails after starting them.
+func (p *Provider) closeGroupCommit() {
+	if p.groupCommit == nil {
+		return
+	}
+	if err := p.groupCommit.Close(context.Background()); err != nil {
+		p.logger.Warn("Group commit did not drain cleanly", slog.Any("err", err))
+	}
 }
 
 // warnGroupCommitDialect warns when group commit is enabled on Postgres, where it was measured
