@@ -36,7 +36,7 @@ func sqliteDialector(cfg defs.Database) gorm.Dialector {
 }
 
 // sqliteDSNWithDefaults appends operator-friendly SQLite pragma defaults —
-// WAL journal mode and a 5s busy_timeout — to dsn, filling in each pragma
+// WAL journal mode, a 5s busy_timeout and _txlock=immediate — to dsn, filling in each pragma
 // independently and only when dsn does not already set it. In-memory databases
 // are left untouched (WAL is meaningless without a file).
 //
@@ -45,6 +45,15 @@ func sqliteDialector(cfg defs.Database) gorm.Dialector {
 // busy_timeout matches mattn/go-sqlite3's built-in 5000ms default — pinning it
 // in the DSN makes the value explicit and survives any future driver-default
 // change; WAL is the actual behavior change here.
+//
+// _txlock=immediate makes the driver open transactions with BEGIN IMMEDIATE.
+// Deferred transactions (the driver default) that read before they write
+// cannot wait for the write lock: SQLite fails the upgrade at once with
+// "database is locked", without calling the busy handler. CreateAction does
+// exactly that, so concurrent callers fail. "immediate" takes the write lock at
+// BEGIN, where _busy_timeout does apply. Trade-off: explicit read-only
+// transactions also take the write lock at BEGIN and queue behind writers
+// (bounded by _busy_timeout). An explicit _txlock=deferred|exclusive wins.
 // This matters because gorm's sqlite dialector passes the DSN to sql.Open
 // unmodified (gorm.io/driver/sqlite Dialector.Initialize), and mattn/go-sqlite3
 // parses driver params (_journal_mode, _busy_timeout, ...) from the query
@@ -72,11 +81,6 @@ func sqliteDSNWithDefaults(dsn string) string {
 	if !strings.Contains(dsn, "_busy_timeout") {
 		missing = append(missing, "_busy_timeout=5000")
 	}
-	// Deferred transactions (the driver default) that read before they write
-	// cannot wait for the write lock: SQLite fails the upgrade at once with
-	// "database is locked", without calling the busy handler. CreateAction
-	// does exactly that, so concurrent callers fail. "immediate" takes the
-	// write lock at BEGIN, where _busy_timeout does apply.
 	if !strings.Contains(dsn, "_txlock") {
 		missing = append(missing, "_txlock=immediate")
 	}
