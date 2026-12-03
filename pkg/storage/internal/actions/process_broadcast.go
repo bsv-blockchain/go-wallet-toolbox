@@ -7,8 +7,8 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/go-softwarelab/common/pkg/seq"
-	"gorm.io/gorm"
 
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/dbretry"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/entity"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/txutils"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
@@ -189,10 +189,26 @@ func (p *process) claimKnownTxs(ctx context.Context, readyToSendTxIDs []string) 
 			}
 
 			// The repository runs on tx's connection, so its statement lands inside the savepoint.
+			// Raw statements, not a nested gorm Transaction: the dialectors discard the errors of
+			// SavePoint/RollbackTo, and a failed ROLLBACK TO leaves the batch transaction aborted.
+			tx := scope.Tx.WithContext(ctx)
+			if err := tx.Exec("SAVEPOINT claim_attempts").Error; err != nil {
+				return fmt.Errorf("failed to open savepoint for attempts bump: %w", err)
+			}
+			bumpErr := knownTxRepo.IncreaseKnownTxAttemptsForTxIDs(ctx, claimed)
+			if bumpErr == nil {
+				claim.attemptsCounted = true
+				return nil
+			}
+			if err := tx.Exec("ROLLBACK TO SAVEPOINT claim_attempts").Error; err != nil {
+				return fmt.Errorf("failed to roll back attempts bump (%w): %w", bumpErr, err)
+			}
+			if dbretry.Retryable(bumpErr) {
+				// Fail the unit so the committer runs it solo, where the bump is retried.
+				return bumpErr
+			}
 			claim.attemptsCounted = true
-			claim.attemptsErr = scope.Tx.WithContext(ctx).Transaction(func(*gorm.DB) error {
-				return knownTxRepo.IncreaseKnownTxAttemptsForTxIDs(ctx, claimed)
-			})
+			claim.attemptsErr = bumpErr
 			return nil
 		}, solo)
 	}

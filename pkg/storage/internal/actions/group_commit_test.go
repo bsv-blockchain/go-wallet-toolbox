@@ -2,15 +2,19 @@ package actions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/actionstore"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/database/models"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/dbretry"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/entity"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/groupcommit"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/repo"
@@ -94,4 +98,62 @@ func TestRunFunding_UsesTheWriterWhenNotGrouped(t *testing.T) {
 
 	batches, _ := committer.Stats()
 	assert.Zero(t, batches)
+}
+
+// claimWithFailingBump runs the grouped claim of one claimable known tx while every attempts bump
+// fails with the error bumpErr returns (nil lets the bump through).
+func claimWithFailingBump(t *testing.T, bumpErr func() error) broadcastClaim {
+	t.Helper()
+	db, cleanup := dbfixtures.TestDatabase(t)
+	t.Cleanup(cleanup)
+
+	const txID = "aa00000000000000000000000000000000000000000000000000000000000000"
+	require.NoError(t, db.DB.Create(&models.KnownTx{TxID: txID, Status: wdk.ProvenTxStatusUnsent}).Error)
+	require.NoError(t, db.DB.Callback().Update().Before("gorm:update").Register("fail_attempts_bump", func(d *gorm.DB) {
+		if m, ok := d.Statement.Dest.(map[string]any); ok {
+			if _, bump := m["attempts"]; bump {
+				if err := bumpErr(); err != nil {
+					_ = d.AddError(err)
+				}
+			}
+		}
+	}))
+
+	logger := logging.NewTestLogger(t)
+	committer := groupcommit.New(db.DB, logger, defs.GroupCommit{Enabled: true}, NewGroupScope)
+	t.Cleanup(func() { require.NoError(t, committer.Close(context.Background())) })
+
+	repos := repo.NewSQLRepositories(db.DB, dbretry.NoRetry())
+	p := &process{logger: logger, knownTxRepo: repos.KnownTx, group: committer}
+
+	claim, claimed, err := p.claimKnownTxs(t.Context(), []string{txID})
+	require.NoError(t, err)
+	require.Equal(t, []string{txID}, claimed)
+
+	var row models.KnownTx
+	require.NoError(t, db.DB.First(&row, "tx_id = ?", txID).Error)
+	assert.Equal(t, wdk.ProvenTxStatusSending, row.Status, "the claim committed")
+	assert.Zero(t, row.Attempts, "the failed bump was rolled back")
+
+	return claim
+}
+
+// A non-retryable bump failure leaves the claim committed and is reported to postClaimed.
+func TestClaimKnownTxs_GroupedBumpFailureKeepsTheClaim(t *testing.T) {
+	errBump := errors.New("bump failed")
+	claim := claimWithFailingBump(t, func() error { return errBump })
+
+	assert.True(t, claim.attemptsCounted)
+	require.ErrorIs(t, claim.attemptsErr, errBump)
+}
+
+// A retryable bump failure fails the unit, so the claim runs solo and postClaimed bumps the
+// attempts itself, with its retrying repository.
+func TestClaimKnownTxs_GroupedRetryableBumpFailureRunsSolo(t *testing.T) {
+	claim := claimWithFailingBump(t, func() error {
+		return &pgconn.PgError{Code: "40P01", Message: "deadlock detected"}
+	})
+
+	assert.False(t, claim.attemptsCounted)
+	assert.NoError(t, claim.attemptsErr)
 }
