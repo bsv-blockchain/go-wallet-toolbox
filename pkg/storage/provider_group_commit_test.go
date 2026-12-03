@@ -168,6 +168,32 @@ func TestGroupCommit_ResultsMatchUngroupedPath(t *testing.T) {
 	assert.Equal(t, off.canceledErr, on.canceledErr)
 }
 
+// TestGroupCommit_SendWaitingSweep runs the send-waiting sweep (a cron) with group commit on: its
+// broadcast claim and broadcast result go through the committer and the tx ends up unmined.
+func TestGroupCommit_SendWaitingSweep(t *testing.T) {
+	given, cleanup := testabilities.Given(t)
+	defer cleanup()
+	activeStorage := given.Provider().
+		WithRandomizer(randomizer.NewTestRandomizer()).
+		WithGroupCommit(defs.GroupCommit{Enabled: true}).
+		GORM()
+
+	_, signedTx := given.Action(activeStorage).
+		WithDelayedBroadcast().
+		WillFailOnBroadcast().
+		Processed()
+	txID := signedTx.TxID().String()
+	_, unitsBefore := storage.GroupCommitStats(activeStorage)
+
+	given.Provider().ARC().WhenQueryingTx(txID).WillReturnTransactionWithoutMerklePath()
+	_, err := activeStorage.SendWaitingTransactions(t.Context(), -time.Minute)
+
+	require.NoError(t, err)
+	assert.Equal(t, wdk.ProvenTxStatusUnmined, knownTxStatus(t, activeStorage, txID))
+	_, units := storage.GroupCommitStats(activeStorage)
+	assert.GreaterOrEqual(t, units-unitsBefore, uint64(2), "the claim and the broadcast result ran grouped")
+}
+
 func knownTxStatus(t *testing.T, provider *storage.Provider, txID string) wdk.ProvenTxReqStatus {
 	t.Helper()
 	statuses, err := provider.Database.CreateRepositories().FindKnownTxStatuses(t.Context(), txID)
