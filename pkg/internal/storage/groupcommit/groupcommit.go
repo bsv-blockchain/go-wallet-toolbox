@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/mattn/go-sqlite3"
 	"gorm.io/gorm"
 
@@ -291,16 +292,26 @@ func (c *Committer[S]) execute(batch []*request[S]) {
 	}
 
 	results := make([]outcome, len(live))
+	defer func() {
+		// A panic outside the units (Begin, SAVEPOINT, Commit, ...) is handed to every caller to
+		// re-raise. The units are not re-run solo: a panic in Commit leaves the outcome unknown.
+		if p := recover(); p != nil {
+			c.logger.ErrorContext(c.ctx, "group commit batch panicked", slog.Int("units", len(live)), slog.Any("panic", p))
+			for i := range results {
+				results[i] = outcome{panicked: true, panicVal: p}
+			}
+		}
+		for i, r := range live {
+			r.done <- results[i]
+		}
+	}()
+
 	if !c.runBatch(live, results) {
 		for i := range results {
 			if !results[i].panicked {
 				results[i] = outcome{solo: true}
 			}
 		}
-	}
-
-	for i, r := range live {
-		r.done <- results[i]
 	}
 }
 
@@ -313,6 +324,11 @@ func (c *Committer[S]) runBatch(live []*request[S], results []outcome) bool {
 			slog.Int("units", len(live)), logging.Error(tx.Error))
 		return false
 	}
+	defer func() {
+		// No-op (ErrTxDone) after Commit or abort; releases the transaction and its connection
+		// if anything below panics.
+		_ = tx.Rollback().Error
+	}()
 
 	scope := c.newScope(tx)
 	for i, r := range live {
@@ -390,10 +406,11 @@ func (c *Committer[S]) runBatch(live []*request[S], results []outcome) bool {
 
 // commitRolledBack reports whether a COMMIT error means the transaction certainly did not commit:
 // the engine rolled it back to break a conflict, or database/sql had already rolled it back
-// (ErrTxDone). A context error is not in the list: pgx sends COMMIT with the transaction's context,
+// (ErrTxDone), or pgx reported that COMMIT of an aborted transaction rolled it back
+// (ErrTxCommitRollback). A context error is not in the list: pgx sends COMMIT with the transaction's context,
 // so a cancellation can interrupt a COMMIT that the server applies.
 func commitRolledBack(err error) bool {
-	return dbretry.Retryable(err) || errors.Is(err, sql.ErrTxDone)
+	return dbretry.Retryable(err) || errors.Is(err, sql.ErrTxDone) || errors.Is(err, pgx.ErrTxCommitRollback)
 }
 
 // sqliteBusy reports a SQLite "database is locked" / "database table is locked" error.

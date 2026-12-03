@@ -2,6 +2,7 @@ package groupcommit_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -601,4 +603,79 @@ func TestCommitter_DeferredSQLiteBatchWithAStaleSnapshotRunsSolo(t *testing.T) {
 	batches, units := c.Stats()
 	assert.Equal(t, uint64(1), batches, "only the blocker's batch committed; the stale one was rolled back")
 	assert.Equal(t, uint64(1), units)
+}
+
+// commitRollbackPool begins transactions whose COMMIT rolls back and fails the way pgx reports a
+// COMMIT of an aborted transaction, or panics when panicVal is set.
+type commitRollbackPool struct {
+	*sql.DB
+	panicVal any
+}
+
+func (p commitRollbackPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	tx, err := p.DB.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &commitRollbackTx{Tx: tx, panicVal: p.panicVal}, nil
+}
+
+type commitRollbackTx struct {
+	*sql.Tx
+	panicVal any
+}
+
+func (t *commitRollbackTx) Commit() error {
+	if t.panicVal != nil {
+		panic(t.panicVal)
+	}
+	_ = t.Tx.Rollback()
+	return fmt.Errorf("commit: %w", pgx.ErrTxCommitRollback)
+}
+
+func TestCommitter_CommitRollbackRunsSolo(t *testing.T) {
+	db, cleanup := dbfixtures.TestDatabase(t)
+	t.Cleanup(cleanup)
+	require.NoError(t, db.DB.AutoMigrate(&gcRow{}))
+	sqlDB, err := db.DB.DB()
+	require.NoError(t, err)
+
+	batchDB := db.DB.WithContext(context.Background()) // clones the statement, so db.DB keeps its pool
+	batchDB.Statement.ConnPool = commitRollbackPool{DB: sqlDB}
+	c := newCommitter(t, batchDB, defs.GroupCommit{Enabled: true})
+
+	var soloRuns int
+	err = c.Do(context.Background(), insert("grouped"), func(ctx context.Context) error {
+		soloRuns++
+		return soloInsert(db.DB, "solo")(ctx)
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, soloRuns)
+	assert.Equal(t, []string{"solo"}, callers(t, db.DB))
+	batches, _ := c.Stats()
+	assert.Zero(t, batches)
+}
+
+// A panic outside the units (here in COMMIT) is re-raised in the caller, the worker survives and
+// the transaction is rolled back.
+func TestCommitter_PanicOutsideAUnitIsRaisedInTheCaller(t *testing.T) {
+	db, cleanup := dbfixtures.TestDatabase(t)
+	t.Cleanup(cleanup)
+	require.NoError(t, db.DB.AutoMigrate(&gcRow{}))
+	sqlDB, err := db.DB.DB()
+	require.NoError(t, err)
+
+	batchDB := db.DB.WithContext(context.Background())
+	batchDB.Statement.ConnPool = commitRollbackPool{DB: sqlDB, panicVal: "commit boom"}
+	c := newCommitter(t, batchDB, defs.GroupCommit{Enabled: true})
+
+	for range 2 { // the second call proves the worker survived the first panic
+		assert.PanicsWithValue(t, "commit boom", func() {
+			_ = c.Do(context.Background(), insert("grouped"), func(context.Context) error {
+				return errors.New("must not run solo: the COMMIT outcome is unknown")
+			})
+		})
+	}
+	assert.Empty(t, callers(t, db.DB), "the deferred rollback released the transaction")
 }
