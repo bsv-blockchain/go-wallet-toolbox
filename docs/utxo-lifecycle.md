@@ -91,7 +91,7 @@ race. `ErrProvidedInputConflict` means the caller asked to spend something alrea
 which no retry can fix.
 
 Index rows are created when a change output is made spendable, promoted by
-`MakeChangeSpendableAndIndexByTxID` or `CreateUTXOForSpendableOutputsByTxID`, restored by
+`QueueDelayedBroadcast` or `CreateUTXOForSpendableOutputsByTxID`, restored by
 `RecreateSpentOutputs`, and deleted on successful spend or on relinquish. The partial
 index `idx_user_utxos_claim` covers `WHERE reserved_by_id IS NULL`, which is the claim
 path.
@@ -136,7 +136,7 @@ sequenceDiagram
     else delayed
         Storage->>Repo: UpdateKnownTxStatus unsent
         Storage->>Repo: UpdateTransactionStatusByTxID sending, expects unprocessed
-        Storage->>Repo: MakeChangeSpendableAndIndexByTxID
+        Storage->>Repo: QueueDelayedBroadcast
         Note over Storage,Repo: change is claimable at queue time
     else immediate
         Storage->>Repo: ClaimKnownTxsForBroadcast

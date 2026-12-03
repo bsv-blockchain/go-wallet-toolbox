@@ -19,12 +19,12 @@ import (
 	"github.com/go-softwarelab/common/pkg/slices"
 	"github.com/go-softwarelab/common/pkg/to"
 	"go.opentelemetry.io/otel/attribute"
-	"gorm.io/gorm"
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
 	pkgentity "github.com/bsv-blockchain/go-wallet-toolbox/pkg/entity"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/metrics"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/satoshi"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/actionstore"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/entity"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/funder"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/repo"
@@ -138,14 +138,17 @@ func FromValidCreateActionArgs(args *wdk.ValidCreateActionArgs) CreateActionPara
 	}
 }
 
+type fundingIndex interface {
+	CountUTXOs(ctx context.Context, userID int, basket string) (int64, error)
+	DeleteIndexRowsForOutputs(ctx context.Context, userID int, ids []uint) error
+}
+
 type create struct {
 	logger          *slog.Logger
-	sqlFunder       *funder.SQL
-	db              *gorm.DB
+	writer          actionstore.Writer
 	basketRepo      BasketRepo
 	txRepo          TransactionsRepo
-	txRepoConcrete  *repo.Transactions
-	utxoRepo        *repo.UTXOs
+	utxoRepo        fundingIndex
 	outputRepo      OutputRepo
 	knownTxRepo     KnownTxRepo
 	commissionRepo  CommissionRepo
@@ -161,13 +164,11 @@ type create struct {
 
 func newCreateAction(
 	logger *slog.Logger,
-	sqlFnd *funder.SQL,
-	db *gorm.DB,
+	writer actionstore.Writer,
 	commissionCfg defs.Commission,
 	basketRepo BasketRepo,
 	txRepo TransactionsRepo,
-	txRepoConcrete *repo.Transactions,
-	utxoRepo *repo.UTXOs,
+	utxoRepo fundingIndex,
 	outputRepo OutputRepo,
 	knownTxRepo KnownTxRepo,
 	commissionRepo CommissionRepo,
@@ -181,11 +182,9 @@ func newCreateAction(
 	logger = logging.Child(logger, "createAction")
 	c := &create{
 		logger:          logger,
-		sqlFunder:       sqlFnd,
-		db:              db,
+		writer:          writer,
 		basketRepo:      basketRepo,
 		txRepo:          txRepo,
-		txRepoConcrete:  txRepoConcrete,
 		utxoRepo:        utxoRepo,
 		commissionCfg:   commissionCfg,
 		outputRepo:      outputRepo,
@@ -452,7 +451,7 @@ func (c *create) Create(ctx context.Context, userID int, params CreateActionPara
 	//
 	// Cross-attempt state: funding, newOutputs, and derivationPrefix are all captured from the
 	// enclosing Create scope but are fully REASSIGNED (via `=`, never appended to) on every
-	// attempt below — c.newOutputs builds a brand-new backing slice per call, c.sqlFunder.Fund
+	// attempt below — c.newOutputs builds a brand-new backing slice per call, fund
 	// returns a brand-new *funder.Result per call, and derivationPrefix is a plain string
 	// reassignment — so a failed attempt's values are always fully overwritten before a retry
 	// (or the final return) reads them; nothing accumulates across attempts.
@@ -460,9 +459,9 @@ func (c *create) Create(ctx context.Context, userID int, params CreateActionPara
 	// The existingUTXOs snapshot above is deliberately NOT refreshed across attempts (it cannot
 	// run inside the transaction, see the deadlock note); staleness only affects how many change
 	// outputs are created, which is clamped to >=1 downstream — never funds-safety.
-	fundingClosure := func(dbTx *gorm.DB) error {
+	fundingClosure := func(fund actionstore.Fund) (*entity.NewTx, error) {
 		var fundErr error
-		funding, fundErr = c.sqlFunder.FundWithConstraints(ctx, funder.FundArgs{
+		funding, fundErr = fund(funder.FundArgs{
 			TargetSat:          targetSat,
 			CurrentTxSize:      initialTxSize,
 			OutputCount:        outputCount,
@@ -474,7 +473,6 @@ func (c *create) Create(ctx context.Context, userID int, params CreateActionPara
 			IsSweep:            isSweep,
 			Existing:           existingUTXOs,
 			Constraints:        constraints,
-			Tx:                 dbTx,
 		})
 		fundedViaFallback = false
 		if useThroughput && fundingBasket.Name != basket.Name && errors.Is(fundErr, wdk.ErrNotEnoughFunds) {
@@ -487,7 +485,7 @@ func (c *create) Create(ctx context.Context, userID int, params CreateActionPara
 			// so the spend policy narrows only pool claims, never the fallback.
 			c.logger.DebugContext(ctx, "funding basket exhausted, falling back to default basket",
 				logging.UserID(userID), logging.Reference(reference), slog.String("fundingBasket", fundingBasket.Name))
-			funding, fundErr = c.sqlFunder.FundWithConstraints(ctx, funder.FundArgs{
+			funding, fundErr = fund(funder.FundArgs{
 				TargetSat:          targetSat,
 				CurrentTxSize:      initialTxSize,
 				OutputCount:        outputCount,
@@ -499,18 +497,17 @@ func (c *create) Create(ctx context.Context, userID int, params CreateActionPara
 				IsSweep:            isSweep,
 				Existing:           basket.NumberOfDesiredUTXOs,
 				Constraints:        funder.Constraints{MaxChangeOutputs: 1},
-				Tx:                 dbTx,
 			})
 			fundedViaFallback = fundErr == nil
 		}
 		if fundErr != nil {
-			return fmt.Errorf("funding failed: %w", fundErr)
+			return nil, fmt.Errorf("funding failed: %w", fundErr)
 		}
 
 		if isSweep {
 			adjSats := funding.ChangeAmount
 			if adjSats < 0 {
-				return wdk.ErrNotEnoughFunds
+				return nil, wdk.ErrNotEnoughFunds
 			}
 			params.Outputs[sweepOutputIndex].Satoshis = primitives.SatoshiValue(adjSats)
 			funding.ChangeAmount = satoshi.Zero()
@@ -539,13 +536,13 @@ func (c *create) Create(ctx context.Context, userID int, params CreateActionPara
 		changeDistribution, distErr := txutils.NewChangeDistribution(funding.ChangeInitialValue, c.random.Uint64).
 			Distribute(funding.ChangeOutputsCount, funding.ChangeAmount)
 		if distErr != nil {
-			return fmt.Errorf("failed to distribute change: %w", distErr)
+			return nil, fmt.Errorf("failed to distribute change: %w", distErr)
 		}
 
 		var dpErr error
 		derivationPrefix, dpErr = c.randomDerivation()
 		if dpErr != nil {
-			return dpErr
+			return nil, dpErr
 		}
 
 		c.logger.DebugContext(
@@ -575,7 +572,7 @@ func (c *create) Create(ctx context.Context, userID int, params CreateActionPara
 			params.FuelShape,
 		)
 		if noErr != nil {
-			return fmt.Errorf("failed to create new outputs: %w", noErr)
+			return nil, fmt.Errorf("failed to create new outputs: %w", noErr)
 		}
 
 		c.logger.DebugContext(
@@ -587,12 +584,12 @@ func (c *create) Create(ctx context.Context, userID int, params CreateActionPara
 
 		totalAllocated, taErr := funding.TotalAllocated()
 		if taErr != nil {
-			return fmt.Errorf("failed to get total allocated inputs: %w", taErr)
+			return nil, fmt.Errorf("failed to get total allocated inputs: %w", taErr)
 		}
 
 		inputBeef, ibErr := processedInputs.Beef.Bytes()
 		if ibErr != nil {
-			return fmt.Errorf("failed to serialize beef: %w", ibErr)
+			return nil, fmt.Errorf("failed to serialize beef: %w", ibErr)
 		}
 
 		c.logger.DebugContext(
@@ -616,7 +613,7 @@ func (c *create) Create(ctx context.Context, userID int, params CreateActionPara
 			txNetSatoshis = satoshi.MustAdd(txNetSatoshis, shapeValue)
 		}
 
-		return c.txRepoConcrete.CreateTransactionInTx(ctx, dbTx, &entity.NewTx{
+		return &entity.NewTx{
 			UserID:            userID,
 			Version:           params.Version,
 			LockTime:          params.LockTime,
@@ -632,11 +629,11 @@ func (c *create) Create(ctx context.Context, userID int, params CreateActionPara
 			InputBeef:         inputBeef,
 			Commission:        c.createCommissionEntity(userID, commOut),
 			UTXOStatus:        wdk.UTXOStatusUnknown,
-		})
+		}, nil
 	}
 
 	err = retryOnContention(ctx, c.logger, c.random, func() error {
-		fundingErr := c.db.WithContext(ctx).Transaction(fundingClosure)
+		fundingErr := c.writer.FundAndSave(ctx, fundingClosure)
 
 		// Funding selected an output the UserUTXO index still advertised as
 		// fundable but which is already spent. The failing transaction rolled

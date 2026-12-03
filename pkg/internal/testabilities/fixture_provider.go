@@ -69,6 +69,7 @@ type providerFixture struct {
 	storagePrivKey         string
 	storageName            string
 	providers              []*storage.Provider
+	providerOptions        []storage.ProviderOption
 
 	t               testing.TB
 	require         *require.Assertions
@@ -168,9 +169,7 @@ func (p *providerFixture) GORMWithCleanDatabase() *storage.Provider {
 	storageIdentityKey, err := wdk.IdentityKey(p.storagePrivKey)
 	p.require.NoError(err)
 
-	activeStorage, err := storage.NewGORMProvider(
-		p.network,
-		p.services,
+	options := []storage.ProviderOption{
 		storage.WithBackgroundBroadcasterContext(p.t.Context()),
 		storage.WithLogger(p.logger),
 		storage.WithGORM(p.db.DB),
@@ -184,7 +183,8 @@ func (p *providerFixture) GORMWithCleanDatabase() *storage.Provider {
 		storage.WithReorg(p.reorg),
 		storage.WithChangeBasket(p.changeBasket),
 		storage.WithUTXOManagement(p.utxoManagement),
-	)
+	}
+	activeStorage, err := storage.NewGORMProvider(p.network, p.services, append(options, p.providerOptions...)...)
 	p.require.NoError(err)
 
 	_, err = activeStorage.Migrate(p.t.Context(), p.storageName, storageIdentityKey)

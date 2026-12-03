@@ -1,0 +1,375 @@
+package aerospike
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	as "github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk/primitives"
+)
+
+// owner addresses a user-specific transaction. The signed bytes, post claim
+// and broadcast result are shared by every wallet observing the same txid.
+type owner struct {
+	User int
+	Ref  string
+}
+type knownTx struct {
+	Raw    []byte
+	Status wdk.ProvenTxReqStatus
+	Owners []owner
+}
+
+func (s *Store) resolveAction(w *as.WritePolicy, o owner) (*as.Key, action, error) {
+	key, err := s.walletKey("wallet_action", o.User, o.Ref)
+	var a action
+	if err != nil {
+		return nil, a, err
+	}
+	ok, err := s.get(w.Txn, key, &a)
+	if err == nil && !ok {
+		err = fmt.Errorf("action %q does not exist for wallet %d", o.Ref, o.User)
+	}
+	return key, a, err
+}
+
+func (s *Store) knownKey(txID string) (*as.Key, error) {
+	return as.NewKey(s.namespace, "wallet_known", txID)
+}
+
+func (s *Store) queueKey(shard int) (*as.Key, error) {
+	return as.NewKey(s.namespace, "wallet_queue", shard)
+}
+
+func (s *Store) setPending(w *as.WritePolicy, id string, add bool) error {
+	key, err := s.queueKey(int(id[0]) % shards)
+	if err != nil {
+		return err
+	}
+	op := as.MapRemoveByKeyOp(entries, id, as.MapReturnType.NONE)
+	if add {
+		op = as.MapPutOp(ordered, entries, id, 1)
+	}
+	_, err = s.client.Operate(w, key, op)
+	return err
+}
+
+// Pending reads the durable index after a worker restart. A listed transaction
+// still has to pass ClaimForBroadcast immediately before posting.
+func (s *Store) Pending(ctx context.Context) ([]string, error) {
+	var ids []string
+	for shard := range shards {
+		key, err := s.queueKey(shard)
+		if err != nil {
+			return nil, err
+		}
+		for offset := 0; ; offset += 128 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			record, ae := s.client.Operate(nil, key, as.MapGetByIndexRangeCountOp(entries, offset, 128, as.MapReturnType.KEY))
+			if ae != nil {
+				if ae.Matches(types.KEY_NOT_FOUND_ERROR) {
+					break
+				}
+				return nil, ae
+			}
+			page, ok := record.Bins[entries].([]any)
+			if !ok {
+				return nil, fmt.Errorf("invalid pending index %T", record.Bins[entries])
+			}
+			for _, item := range page {
+				id, ok := item.(string)
+				if !ok {
+					return nil, errors.New("invalid pending transaction ID")
+				}
+				ids = append(ids, id)
+			}
+			if len(page) < 128 {
+				break
+			}
+		}
+	}
+	return ids, nil
+}
+
+// QueueSigned persists a signed transaction after the caller's wallet and
+// script checks. No network post takes place inside this operation.
+func (s *Store) QueueSigned(ctx context.Context, user int, ref string, raw []byte) (string, error) {
+	tx, err := transaction.NewTransactionFromBytes(raw)
+	if err != nil {
+		return "", err
+	}
+	id := tx.TxID().String()
+	knownKey, err := s.knownKey(id)
+	if err != nil {
+		return "", err
+	}
+	o := owner{user, ref}
+	err = s.transact(ctx, func(w *as.WritePolicy) (*as.Key, error) {
+		key, a, err := s.resolveAction(w, o)
+		if err != nil {
+			return nil, err
+		}
+		if a.Tx.TxID != nil && *a.Tx.TxID == id && (a.Tx.Status == wdk.TxStatusSending || a.Tx.Status == wdk.TxStatusUnproven) {
+			return nil, nil
+		}
+		if a.Tx.Status != wdk.TxStatusUnsigned {
+			return nil, fmt.Errorf("cannot queue %s action", a.Tx.Status)
+		}
+		inputs := make(map[wdk.OutPoint]bool, len(tx.Inputs))
+		for _, input := range tx.Inputs {
+			if input.SourceTXID == nil {
+				return nil, errors.New("signed input has no source transaction")
+			}
+			outpoint := wdk.OutPoint{TxID: input.SourceTXID.String(), Vout: input.SourceTxOutIndex}
+			if inputs[outpoint] {
+				return nil, errors.New("duplicate signed input")
+			}
+			inputs[outpoint] = true
+		}
+		for _, id := range a.Tx.SpentOutputIDs {
+			k, err := s.coinKey(user, id)
+			if err != nil {
+				return nil, err
+			}
+			var c coin
+			ok, err := s.get(w.Txn, k, &c)
+			if err != nil {
+				return nil, err
+			}
+			if !ok || c.SpentBy != ref || !inputs[c.Source] {
+				return nil, errors.New("signed transaction does not spend reserved input")
+			}
+		}
+		if len(tx.Outputs) != len(a.Tx.Outputs) {
+			return nil, errors.New("signed transaction output count differs from action")
+		}
+		for i, out := range a.Tx.Outputs {
+			if uint64(out.Vout) >= uint64(len(tx.Outputs)) {
+				return nil, fmt.Errorf("invalid action vout %d", out.Vout)
+			}
+			signed := tx.Outputs[out.Vout]
+			sats, err := out.Satoshis.UInt64()
+			if err != nil || signed.Satoshis != sats {
+				return nil, fmt.Errorf("signed output %d value differs from action", out.Vout)
+			}
+			script := primitives.HexString(fmt.Sprintf("%x", signed.LockingScript.Bytes()))
+			if out.LockingScript != nil && !strings.EqualFold(string(*out.LockingScript), string(script)) {
+				return nil, fmt.Errorf("signed output %d script differs from action", out.Vout)
+			}
+			out.LockingScript = &script
+			k, err := s.walletKey("wallet_outpoint", user, fmt.Sprintf("%s.%d", id, out.Vout))
+			if err != nil {
+				return nil, err
+			}
+			if err = s.put(w, k, a.OutputIDs[i], true); err != nil {
+				return nil, err
+			}
+		}
+
+		var known knownTx
+		exists, err := s.get(w.Txn, knownKey, &known)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			known = knownTx{Raw: raw, Status: wdk.ProvenTxStatusUnsent}
+		}
+		if !bytes.Equal(known.Raw, raw) {
+			return nil, errors.New("signed transaction bytes differ")
+		}
+		tier := wdk.UTXOStatusSending
+		a.Tx.Status = wdk.TxStatusSending
+		switch known.Status {
+		case wdk.ProvenTxStatusUnsent, wdk.ProvenTxStatusSending:
+			if err = s.setPending(w, id, true); err != nil {
+				return nil, err
+			}
+		case wdk.ProvenTxStatusUnmined:
+			tier = wdk.UTXOStatusUnproven
+			a.Tx.Status = wdk.TxStatusUnproven
+		default:
+			return nil, fmt.Errorf("cannot queue known transaction in %s", known.Status)
+		}
+		known.Owners = append(known.Owners, o)
+		if err = s.put(w, knownKey, known, !exists); err != nil {
+			return nil, err
+		}
+		a.Tx.TxID = &id
+		if err = s.advanceOutputs(w, a, tier); err != nil {
+			return nil, err
+		}
+		return key, s.put(w, key, a, false)
+	})
+	return id, err
+}
+
+func (s *Store) advanceOutputs(w *as.WritePolicy, a action, tier wdk.UTXOStatus) error {
+	for i, id := range a.OutputIDs {
+		key, err := s.coinKey(a.Tx.UserID, id)
+		if err != nil {
+			return err
+		}
+		var c coin
+		exists, err := s.get(w.Txn, key, &c)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("action output %d is missing", id)
+		}
+		if c.SpentBy != "" || c.Status == tier {
+			continue
+		}
+		if c.Status != "" && c.Basket != "" && c.Satoshis > 0 {
+			if err = s.index(w, c, false); err != nil {
+				return err
+			}
+		}
+		c.Status = tier
+		if a.Tx.TxID != nil {
+			c.Source = wdk.OutPoint{TxID: *a.Tx.TxID, Vout: a.Tx.Outputs[i].Vout}
+		}
+		if err = s.put(w, key, c, false); err != nil {
+			return err
+		}
+		if tier != "" && c.Basket != "" && c.Satoshis > 0 {
+			if err = s.index(w, c, true); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// A sending record remains eligible for crash recovery. Network posting is
+// at-least-once by Bitcoin txid. A claim prevents a subsequent abort from
+// releasing inputs for a transaction that may have reached the network.
+func (s *Store) ClaimForBroadcast(ctx context.Context, id string) ([]byte, error) {
+	key, err := s.knownKey(id)
+	if err != nil {
+		return nil, err
+	}
+	var raw []byte
+	err = s.transact(ctx, func(w *as.WritePolicy) (*as.Key, error) {
+		var k knownTx
+		ok, err := s.get(w.Txn, key, &k)
+		if err != nil || !ok {
+			return nil, err
+		}
+		if k.Status != wdk.ProvenTxStatusUnsent && k.Status != wdk.ProvenTxStatusSending {
+			return nil, nil
+		}
+		k.Status = wdk.ProvenTxStatusSending
+		raw = k.Raw
+		return key, s.put(w, key, k, false)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func (s *Store) ApplyAccepted(ctx context.Context, id string) error {
+	key, err := s.knownKey(id)
+	if err != nil {
+		return err
+	}
+	return s.transact(ctx, func(w *as.WritePolicy) (*as.Key, error) {
+		var k knownTx
+		ok, err := s.get(w.Txn, key, &k)
+		if err != nil || !ok || k.Status != wdk.ProvenTxStatusSending {
+			return nil, err
+		}
+		for _, o := range k.Owners {
+			actionKey, a, err := s.resolveAction(w, o)
+			if err != nil {
+				return nil, err
+			}
+			if a.Tx.Status != wdk.TxStatusSending {
+				continue
+			}
+			a.Tx.Status = wdk.TxStatusUnproven
+			if err = s.advanceOutputs(w, a, wdk.UTXOStatusUnproven); err != nil {
+				return nil, err
+			}
+			if err = s.put(w, actionKey, a, false); err != nil {
+				return nil, err
+			}
+		}
+		k.Status = wdk.ProvenTxStatusUnmined
+		if err = s.setPending(w, id, false); err != nil {
+			return nil, err
+		}
+		return key, s.put(w, key, k, false)
+	})
+}
+
+func (s *Store) Abort(ctx context.Context, user int, ref string) error {
+	o := owner{user, ref}
+	return s.transact(ctx, func(w *as.WritePolicy) (*as.Key, error) {
+		key, a, err := s.resolveAction(w, o)
+		if err != nil {
+			return nil, err
+		}
+		// This write prototype creates unsigned actions and moves them directly
+		// to sending. The SQL provider allows abort only before that handoff.
+		if !a.Tx.IsOutgoing || a.Tx.Status != wdk.TxStatusUnsigned {
+			return nil, fmt.Errorf("%w: action status %s", wdk.ErrNotAbortableAction, a.Tx.Status)
+		}
+
+		for _, id := range a.OutputIDs {
+			ck, err := s.coinKey(user, id)
+			if err != nil {
+				return nil, err
+			}
+			var c coin
+			ok, err := s.get(w.Txn, ck, &c)
+			if err != nil {
+				return nil, err
+			}
+			if !ok || c.SpentBy != "" {
+				return nil, errors.New("created output is missing or has a dependent spend")
+			}
+		}
+		if err = s.advanceOutputs(w, a, ""); err != nil {
+			return nil, err
+		}
+		inputs := slices.Concat(a.Tx.SpentOutputIDs, a.Tx.ReservedOutputIDs)
+		slices.Sort(inputs)
+		for _, id := range slices.Compact(inputs) {
+			ck, err := s.coinKey(user, id)
+			if err != nil {
+				return nil, err
+			}
+			var c coin
+			ok, err := s.get(w.Txn, ck, &c)
+			if err != nil {
+				return nil, err
+			}
+			if !ok || c.SpentBy != ref {
+				return nil, fmt.Errorf("input %d claim changed", id)
+			}
+			c.SpentBy = ""
+			if err = s.put(w, ck, c, false); err != nil {
+				return nil, err
+			}
+			if c.Basket != "" && c.Status != "" {
+				if err = s.index(w, c, true); err != nil {
+					return nil, err
+				}
+			}
+		}
+		a.Tx.Status = wdk.TxStatusAborted
+		return key, s.put(w, key, a, false)
+	})
+}

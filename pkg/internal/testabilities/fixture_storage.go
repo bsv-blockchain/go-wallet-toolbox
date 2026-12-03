@@ -115,20 +115,25 @@ type storageFixture struct {
 }
 
 func Given(t testing.TB, configModifiers ...dbfixtures.DBConfigModifier) (given StorageFixture, cleanup func()) {
-	return newStorageFixture(t, fixtures.StorageServerPrivKey, fixtures.StorageName, configModifiers...)
+	return newStorageFixture(t, logging.NewTestLogger(t), fixtures.StorageServerPrivKey, fixtures.StorageName, nil, configModifiers...)
+}
+
+// GivenWithLogger configures the database and provider logger and applies additional provider options.
+func GivenWithLogger(t testing.TB, logger *slog.Logger, providerOptions ...storage.ProviderOption) (given StorageFixture, cleanup func()) {
+	return newStorageFixture(t, logger, fixtures.StorageServerPrivKey, fixtures.StorageName, providerOptions)
 }
 
 func GivenCustomStorage(t testing.TB, identityKey, name string) (given StorageFixture, cleanup func()) {
-	return newStorageFixture(t, identityKey, name, dbfixtures.WithSQLiteFileName(name))
+	return newStorageFixture(t, logging.NewTestLogger(t), identityKey, name, nil, dbfixtures.WithSQLiteFileName(name))
 }
 
-func newStorageFixture(t testing.TB, identityKey, name string, configModifiers ...dbfixtures.DBConfigModifier) (given StorageFixture, cleanup func()) {
-	db, dbCleanup := dbfixtures.TestDatabase(t, configModifiers...)
+func newStorageFixture(t testing.TB, logger *slog.Logger, identityKey, name string, providerOptions []storage.ProviderOption, configModifiers ...dbfixtures.DBConfigModifier) (given StorageFixture, cleanup func()) {
+	db, dbCleanup := dbfixtures.TestDatabaseWithLogger(t, logger, configModifiers...)
 
 	s := &storageFixture{
 		t:              t,
 		require:        require.New(t),
-		logger:         logging.NewTestLogger(t),
+		logger:         logger,
 		db:             db,
 		storagePrivKey: identityKey,
 		storageName:    name,
@@ -158,6 +163,7 @@ func newStorageFixture(t testing.TB, identityKey, name string, configModifiers .
 		scriptsVerifierFixture: newScriptsVerifierFixture(),
 		storagePrivKey:         s.storagePrivKey,
 		storageName:            s.storageName,
+		providerOptions:        providerOptions,
 	}
 
 	return s, func() {

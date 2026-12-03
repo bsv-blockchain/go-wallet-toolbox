@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
-	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/funder"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/actionstore"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/repo"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/storage/internal/service"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
@@ -84,7 +84,7 @@ func (a *Actions) BroadcasterQueueStats() (depth, capacity int) {
 func New(
 	ctx context.Context,
 	logger *slog.Logger,
-	fnd *funder.SQL,
+	writer actionstore.Writer,
 	commission defs.Commission,
 	repos *repo.Repositories,
 	uow UnitOfWork,
@@ -123,11 +123,9 @@ func New(
 	return &Actions{
 		create: newCreateAction(
 			logger,
-			fnd,
-			repos.DB,
+			writer,
 			commission,
 			repos.OutputBaskets,
-			repos.Transactions,
 			repos.Transactions,
 			repos.UTXOs,
 			repos.Outputs,

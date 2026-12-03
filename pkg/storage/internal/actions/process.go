@@ -687,57 +687,30 @@ func (p *process) setBatchForTxs(ctx context.Context, txIDs []string) error {
 	return nil
 }
 
-// queueTxForDelayedBroadcast moves one transaction into the pre-send state and
-// makes its change claimable. A status update that is skipped because the
-// transaction already advanced past this stage is expected and not an error.
-func (p *process) queueTxForDelayedBroadcast(ctx context.Context, txID string) error {
-	err := p.knownTxRepo.UpdateKnownTxStatus(ctx, txID, wdk.ProvenTxStatusUnsent, wdk.ProvenTxReqBeyondBroadcastStageStatuses, nil)
-	if err != nil && !errors.Is(err, repo.ErrStatusUpdateSkipped) {
-		return fmt.Errorf("failed to update known tx status for txID %s: %w", txID, err)
-	}
-	if err != nil {
-		// Legitimate: the tx is already beyond the broadcast stage, so there is
-		// nothing to re-queue as unsent.
-		p.logger.DebugContext(ctx, "known tx status update skipped (already beyond broadcast stage)", slog.String("txID", txID), logging.Error(err))
-	}
-
-	err = p.txRepo.UpdateTransactionStatusByTxID(ctx, txID, wdk.TxStatusSending, wdk.TxStatusUnprocessed)
-	if err != nil && !errors.Is(err, repo.ErrStatusUpdateSkipped) {
-		return fmt.Errorf("failed to update transaction status for txID %s: %w", txID, err)
-	}
-	if err != nil {
-		// The user transaction is no longer in the expected pre-send state
-		// (e.g. it advanced concurrently). Do not downgrade it.
-		p.logger.DebugContext(ctx, "transaction status update skipped (not in expected pre-send state)", slog.String("txID", txID), logging.Error(err))
-	}
-
-	// Make this tx's change/fuel outputs claimable NOW at the "sending" tier.
-	// Waiting for network acceptance to flip them spendable starves the fuel
-	// pool at high request rates, because the acceptance pipeline runs orders
-	// of magnitude slower than creation. Only spend policies that accept
-	// unconfirmed funds will select them.
-	if err = p.utxoRepo.MakeChangeSpendableAndIndexByTxID(ctx, txID); err != nil {
-		return fmt.Errorf("failed to make outputs spendable for delayed txID %s: %w", txID, err)
-	}
-	return nil
-}
-
 func (p *process) processDelayedTransactions(ctx context.Context, txIDs []string, beef *transaction.Beef) ([]wdk.SendWithResult, error) {
 	sendWithResults := make([]wdk.SendWithResult, 0, len(txIDs))
+	queued := make([]string, 0, len(txIDs))
 	for _, txID := range txIDs {
-		if err := p.queueTxForDelayedBroadcast(ctx, txID); err != nil {
+		status, err := p.knownTxRepo.QueueDelayedBroadcast(ctx, txID)
+		if err != nil {
 			return nil, err
 		}
 
+		if status == wdk.ProvenTxStatusUnsent {
+			queued = append(queued, txID)
+		}
 		sendWithResults = append(sendWithResults, wdk.SendWithResult{
 			TxID:   primitives.TXIDHexString(txID),
-			Status: wdk.SendWithResultStatusSending,
+			Status: status.SendWithResultStatus(),
 		})
 	}
 
-	added := p.backgroundBroadcaster.Add(beef, txIDs)
+	if len(queued) == 0 {
+		return sendWithResults, nil
+	}
+	added := p.backgroundBroadcaster.Add(beef, queued)
 	if !added {
-		p.recordBroadcasterOverflow(ctx, len(txIDs))
+		p.recordBroadcasterOverflow(ctx, len(queued))
 	}
 
 	return sendWithResults, nil
