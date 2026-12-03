@@ -323,7 +323,7 @@ func TestPostFromBEEF_PostEFBatchWithArcade(t *testing.T) {
 			require.NotEmpty(t, results)
 			assert.Equal(t, "Arcade", results[0].Name)
 			if status == http.StatusOK {
-				assert.NoError(t, results[0].Error)
+				require.NoError(t, results[0].Error)
 			}
 			assert.Empty(t, batch.batchCalls)
 
