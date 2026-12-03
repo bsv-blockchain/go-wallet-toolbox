@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/history"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/testabilities/dbfixtures"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk/primitives"
 )
 
 // batchSizes covers the default (single-row), a size smaller than the input (several statements)
@@ -172,5 +173,28 @@ func TestCreateTransaction_BatchedOutputsShareCreatedAt(t *testing.T) {
 	require.Len(t, outputs, 5)
 	for _, o := range outputs {
 		assert.True(t, o.CreatedAt.Equal(outputs[0].CreatedAt), "vout %d created_at differs", o.Vout)
+	}
+}
+
+// Two transactions of one batch sharing a label: the label row is inserted once and linked to both.
+func TestCreateTransactions_SharedLabelInOneBatch(t *testing.T) {
+	for _, size := range batchSizes {
+		t.Run(fmt.Sprintf("size_%d", size), func(t *testing.T) {
+			f := newBasketFixtureWith(t, withBatchSize(size))
+			ctx := t.Context()
+			user, err := f.repos.CreateUser(ctx, "batch-label-user", "s", wdk.DefaultBasketConfiguration())
+			require.NoError(t, err)
+
+			first, second := f.newTx(user.ID), f.newTx(user.ID)
+			first.Labels = []primitives.StringUnder300{"shared", "only-first"}
+			second.Labels = []primitives.StringUnder300{"shared", "only-second"}
+			require.NoError(t, f.repos.CreateTransactions(ctx, []*storageentity.NewTx{first, second}))
+
+			var labels, links int64
+			require.NoError(t, f.db.Model(&models.Label{}).Where("user_id = ?", user.ID).Count(&labels).Error)
+			require.NoError(t, f.db.Model(&models.TransactionLabel{}).Where("label_user_id = ?", user.ID).Count(&links).Error)
+			assert.Equal(t, int64(3), labels)
+			assert.Equal(t, int64(4), links)
+		})
 	}
 }
