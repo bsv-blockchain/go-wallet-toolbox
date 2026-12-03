@@ -7,7 +7,8 @@ import (
 
 // broadcastTx is one transaction on its way to the broadcasters, in every form they take: EF
 // bytes (Arcade, PostEFBatch implementations), raw bytes (PostTX) and EF hex (ARC, PostEF
-// implementations). The hex is encoded at most once, and only when a broadcaster asks for it.
+// implementations). The hex is encoded lazily and shared by every broadcaster that asks for
+// it; Arcade's failure note still encodes its own copy when PostEFBytes fails.
 type broadcastTx struct {
 	ef    []byte
 	rawTx []byte

@@ -488,6 +488,11 @@ func New(logger *slog.Logger, config defs.WalletServices, opts ...func(*Options)
 	}
 	walletServices.validRoots = cacheStore.Store("validroot:" + string(config.Chain))
 
+	if router != nil && len(postEFBatchFuncs) > 0 {
+		_, names := walletServices.postEFBatchServices.GetNames()
+		walletServices.logger.WarnContext(context.Background(), "PostEFBatch implementations are not used while Arcade is enabled",
+			slog.String("services", strings.Join(names, ",")))
+	}
 	walletServices.logActiveServices()
 	return walletServices
 }
