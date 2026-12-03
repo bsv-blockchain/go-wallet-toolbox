@@ -748,8 +748,6 @@ func (s *WalletServices) PostFromBEEF(ctx context.Context, beef *transaction.Bee
 		tracing.EndTracing(span, err)
 	}()
 
-	allResults := make([]*wdk.PostFromBEEFServiceResult, 0)
-
 	txutils.BindBumpsAndTransactions(beef, s.logger)
 
 	// check if beef contains only one child transaction
@@ -769,69 +767,25 @@ func (s *WalletServices) PostFromBEEF(ctx context.Context, beef *transaction.Bee
 		return nil, fmt.Errorf("failed to hydrate beef for script verification: %w", err)
 	}
 
-	// With PostEFBatch implementations every transaction goes to them in one call. That needs
-	// every transaction up front. Hydration above already fails for a subject missing from the
-	// beef; should one still be missing or have no EF, the loop below runs instead, which posts
-	// the transactions before it and then fails, as it always has.
-	if s.broadcastRouter == nil && s.postEFBatchServices.Len() > 0 {
-		if pending, ok := pendingBroadcasts(beef, txIDs); ok {
-			if len(pending) == 0 {
-				return allResults, nil
-			}
-			return s.postToAll(ctx, pending)
-		}
+	pending, pendingErr := pendingBroadcasts(beef, txIDs)
+	if pendingErr != nil {
+		return nil, pendingErr
+	}
+	allResults := make([]*wdk.PostFromBEEFServiceResult, 0)
+	if len(pending) == 0 {
+		return allResults, nil
 	}
 
-	for _, txID := range txIDs {
-		tx := beef.FindTransaction(txID)
-		if tx == nil {
-			return nil, fmt.Errorf("transaction %s not found in beef", txID)
+	// Arcade-first routing with circuit-breaker failover.
+	if s.broadcastRouter != nil {
+		for _, p := range pending {
+			allResults = append(allResults, s.broadcastRouter.broadcast(ctx, p.tx, p.txID)...)
 		}
-
-		// skip already mined txs
-		if tx.MerklePath != nil {
-			continue
-		}
-
-		rawTx := tx.Bytes()
-		ef, err := tx.EF()
-		if err != nil {
-			return nil, fmt.Errorf("failed to get efhex from tx %s: %w", tx.TxID().String(), err)
-		}
-
-		// Arcade-first routing with circuit-breaker failover.
-		if s.broadcastRouter != nil {
-			allResults = append(allResults, s.broadcastRouter.broadcast(ctx, newBroadcastTx(ef, rawTx), txID)...)
-			continue
-		}
-
-		// legacy path (Arcade disabled, e.g. testnet): broadcast via the parallel queues
-		if s.postEFBatchServices.Len() > 0 {
-			results, err := s.postToAll(ctx, []pendingBroadcast{{txID: txID, tx: newBroadcastTx(ef, rawTx)}})
-			if err != nil {
-				return nil, err
-			}
-			allResults = append(allResults, results...)
-			continue
-		}
-
-		efResults, efErr := s.postEFServices.All(ctx, hex.EncodeToString(ef), txID)
-
-		txResults, txErr := s.postTXServices.All(ctx, rawTx)
-
-		if errors.Is(efErr, servicequeue.ErrNoServicesRegistered) && errors.Is(txErr, servicequeue.ErrNoServicesRegistered) {
-			return nil, fmt.Errorf("no services registered for broadcasting")
-		}
-
-		if efErr == nil {
-			allResults = append(allResults, slices.Map(efResults, s.mapToPostBEEFServiceResult)...)
-		}
-		if txErr == nil {
-			allResults = append(allResults, slices.Map(txResults, s.mapToPostBEEFServiceResult)...)
-		}
+		return allResults, nil
 	}
 
-	return allResults, nil
+	// legacy path (Arcade disabled, e.g. testnet): broadcast via the parallel queues
+	return s.postToAll(ctx, pending)
 }
 
 // pendingBroadcast is a transaction PostFromBEEF has to post.
@@ -841,24 +795,26 @@ type pendingBroadcast struct {
 }
 
 // pendingBroadcasts returns the transactions of txIDs to post, in order, skipping mined ones.
-// It reports false when a transaction is not in beef or cannot be turned into EF.
-func pendingBroadcasts(beef *transaction.Beef, txIDs []string) ([]pendingBroadcast, bool) {
+// After HydrateBEEFSubjects every subject is in beef and every input with a SourceTXID has its
+// source, so neither error is expected: EF could then fail only for an input without a
+// SourceTXID, which no transaction from a BEEF has.
+func pendingBroadcasts(beef *transaction.Beef, txIDs []string) ([]pendingBroadcast, error) {
 	pending := make([]pendingBroadcast, 0, len(txIDs))
 	for _, txID := range txIDs {
 		tx := beef.FindTransaction(txID)
 		if tx == nil {
-			return nil, false
+			return nil, fmt.Errorf("transaction %s not found in beef", txID)
 		}
 		if tx.MerklePath != nil {
 			continue
 		}
 		ef, err := tx.EF()
 		if err != nil {
-			return nil, false
+			return nil, fmt.Errorf("failed to get ef from tx %s: %w", txID, err)
 		}
 		pending = append(pending, pendingBroadcast{txID: txID, tx: newBroadcastTx(ef, tx.Bytes())})
 	}
-	return pending, true
+	return pending, nil
 }
 
 // postToAll posts the transactions, in order, to every PostEF and PostTX service: the
@@ -867,29 +823,15 @@ func pendingBroadcasts(beef *transaction.Beef, txIDs []string) ([]pendingBroadca
 // them in one call, which runs alongside. The results are grouped per transaction, in the
 // order of the transactions: its PostEF results in registration order, then its PostTX results.
 func (s *WalletServices) postToAll(ctx context.Context, pending []pendingBroadcast) ([]*wdk.PostFromBEEFServiceResult, error) {
-	efRegistered := len(s.postEFOrder) > 0
-	if !efRegistered && !s.hasPostTXServices() {
+	hasPostEF, hasPostTX := s.hasPostEFServices(), s.hasPostTXServices()
+	if len(s.postEFOrder) == 0 && !hasPostTX {
 		return nil, fmt.Errorf("no services registered for broadcasting")
 	}
 
-	hasPostEF, hasPostTX := s.hasPostEFServices(), s.hasPostTXServices()
-
-	var batchResults [][]*servicequeue.NamedResult[*wdk.PostedTxID]
+	batchResults := make([][]*servicequeue.NamedResult[*wdk.PostedTxID], len(pending))
 	var wg sync.WaitGroup
 	if s.postEFBatchServices.Len() > 0 {
-		items := make([]EFTransaction, len(pending))
-		for i, p := range pending {
-			items[i] = EFTransaction{TxID: p.txID, EF: p.tx.ef}
-		}
-		postBatch := func() {
-			// Never ErrNoServicesRegistered: the queue is not empty.
-			batchResults, _ = s.postEFBatchServices.All(ctx, items)
-		}
-		if hasPostEF || hasPostTX {
-			wg.Go(postBatch)
-		} else {
-			postBatch()
-		}
+		wg.Go(func() { batchResults = s.postEFBatch(ctx, pending) })
 	}
 
 	perTxEF := make([][]*servicequeue.NamedResult[*wdk.PostedTxID], len(pending))
@@ -906,19 +848,46 @@ func (s *WalletServices) postToAll(ctx context.Context, pending []pendingBroadca
 
 	allResults := make([]*wdk.PostFromBEEFServiceResult, 0, len(pending)*(len(s.postEFOrder)+1))
 	for i := range pending {
-		efResults := perTxEF[i]
-		if batchResults != nil {
-			efResults = append(efResults, batchResults[i]...)
-		}
-		if len(perTxEF[i]) > 0 && batchResults != nil {
-			goslices.SortStableFunc(efResults, func(a, b *servicequeue.NamedResult[*wdk.PostedTxID]) int {
-				return s.postEFOrder[a.Name()] - s.postEFOrder[b.Name()]
-			})
-		}
-		allResults = append(allResults, slices.Map(efResults, s.mapToPostBEEFServiceResult)...)
+		allResults = append(allResults, slices.Map(s.mergePostEFResults(perTxEF[i], batchResults[i]), s.mapToPostBEEFServiceResult)...)
 		allResults = append(allResults, slices.Map(perTxTX[i], s.mapToPostBEEFServiceResult)...)
 	}
 	return allResults, nil
+}
+
+// postEFBatch posts every transaction to each PostEFBatch service in one call and returns the
+// results per transaction. The services must answer in the order of the transactions; a result
+// for another txid is kept, as Aggregated keys by txid, but logged as a warning.
+func (s *WalletServices) postEFBatch(ctx context.Context, pending []pendingBroadcast) [][]*servicequeue.NamedResult[*wdk.PostedTxID] {
+	items := make([]EFTransaction, len(pending))
+	for i, p := range pending {
+		items[i] = EFTransaction{TxID: p.txID, EF: p.tx.ef}
+	}
+	// Never ErrNoServicesRegistered: the caller checks the queue is not empty.
+	perItem, _ := s.postEFBatchServices.All(ctx, items)
+	for i, results := range perItem {
+		for _, r := range results {
+			if r.IsNotError() && r.MustGetValue().TxID != items[i].TxID {
+				s.logger.WarnContext(ctx, "PostEFBatch result is for another transaction than the one at its position",
+					slog.String("service", r.Name()), slog.String("txID", items[i].TxID), slog.String("resultTxID", r.MustGetValue().TxID))
+			}
+		}
+	}
+	return perItem
+}
+
+// mergePostEFResults returns the PostEF and PostEFBatch results of one transaction in rank order.
+func (s *WalletServices) mergePostEFResults(perTx, batch []*servicequeue.NamedResult[*wdk.PostedTxID]) []*servicequeue.NamedResult[*wdk.PostedTxID] {
+	if len(batch) == 0 {
+		return perTx
+	}
+	if len(perTx) == 0 {
+		return batch
+	}
+	merged := goslices.Concat(perTx, batch)
+	goslices.SortStableFunc(merged, func(a, b *servicequeue.NamedResult[*wdk.PostedTxID]) int {
+		return s.postEFOrder[a.Name()] - s.postEFOrder[b.Name()]
+	})
+	return merged
 }
 
 func (s *WalletServices) hasPostEFServices() bool {
