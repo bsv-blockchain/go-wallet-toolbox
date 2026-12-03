@@ -58,9 +58,10 @@ func (q *BatchQueue[A, R]) Len() int {
 	return len(q.services)
 }
 
-// GetNames returns the method name and a slice of service names.
+// GetNames returns the method name with a "Batch" suffix, so it does not clash with the
+// per-item queue of the same method, and a slice of service names.
 func (q *BatchQueue[A, R]) GetNames() (methodName string, serviceNames []string) {
-	methodName = q.methodName
+	methodName = q.methodName + "Batch"
 	serviceNames = make([]string, len(q.services))
 	for i, s := range q.services {
 		serviceNames[i] = s.Name()

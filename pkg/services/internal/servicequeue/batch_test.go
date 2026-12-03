@@ -106,4 +106,11 @@ func TestBatchQueue_All(t *testing.T) {
 		require.ErrorIs(t, err, servicequeue.ErrNoServicesRegistered)
 		assert.Zero(t, queue.Len())
 	})
+
+	t.Run("its names do not clash with the per-item queue of the same method", func(t *testing.T) {
+		queue := servicequeue.NewBatchQueue(logging.NewTestLogger(t), nil, "Do", servicequeue.NewBatchService("first", upper))
+		methodName, serviceNames := queue.GetNames()
+		assert.Equal(t, "DoBatch", methodName)
+		assert.Equal(t, []string{"first"}, serviceNames)
+	})
 }
