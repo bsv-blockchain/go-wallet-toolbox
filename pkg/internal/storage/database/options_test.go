@@ -57,11 +57,15 @@ func TestGormConfig_OptionsAreApplied(t *testing.T) {
 	assert.Equal(t, 250, cfg.CreateBatchSize)
 }
 
-func TestDatabaseValidate_RejectsNegativeInsertBatchSize(t *testing.T) {
+func TestDatabaseValidate_RejectsOutOfRangeInsertBatchSize(t *testing.T) {
 	c := defs.DefaultDBConfig()
 	c.InsertBatchSize = -1
 	require.Error(t, c.Validate())
+	c.InsertBatchSize = defs.DBMaxInsertBatchSize + 1
+	require.Error(t, c.Validate())
 	c.InsertBatchSize = 0
+	require.NoError(t, c.Validate())
+	c.InsertBatchSize = defs.DBMaxInsertBatchSize
 	require.NoError(t, c.Validate())
 }
 

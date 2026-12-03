@@ -65,9 +65,14 @@ type Database struct {
 	// as one statement and the bulk repository helpers insert row by row. A value > 0 splits
 	// slice inserts into statements of at most that many rows and lets the batched repository
 	// helpers use them. It also applies to every other slice or association insert on the
-	// connection.
+	// connection. At most DBMaxInsertBatchSize.
 	InsertBatchSize int `mapstructure:"insert_batch_size"`
 }
+
+// DBMaxInsertBatchSize bounds InsertBatchSize. Postgres allows 65535 bind parameters per
+// statement and the widest batched row (an output) binds 21 columns, so 65535/21 = 3120 rows is
+// the hard ceiling; the bound keeps a margin below it.
+const DBMaxInsertBatchSize = 3000
 
 // DBPreparedStatementCacheSize bounds the GORM prepared statement cache when PrepareStatements is on.
 // GORM keys the cache by SQL text, so variable-length IN lists and variable-row inserts create one
@@ -154,6 +159,10 @@ func (db *Database) Validate() (err error) {
 
 	if db.InsertBatchSize < 0 {
 		return fmt.Errorf("invalid DB insert batch size %d: must not be negative", db.InsertBatchSize)
+	}
+
+	if db.InsertBatchSize > DBMaxInsertBatchSize {
+		return fmt.Errorf("invalid DB insert batch size %d: must not exceed %d", db.InsertBatchSize, DBMaxInsertBatchSize)
 	}
 
 	return nil
