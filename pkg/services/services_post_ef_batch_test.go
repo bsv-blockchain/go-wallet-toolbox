@@ -1,9 +1,15 @@
 package services_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 
@@ -12,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/testabilities/testservices"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/services"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
@@ -271,4 +278,81 @@ func TestPostFromBEEF_PostEFBatch(t *testing.T) {
 		assert.Equal(t, []string{parent.TxID().String()}, custom.efHexCalls)
 		assert.Empty(t, custom.batchCalls)
 	})
+}
+
+// customServicesWithLog builds services that broadcast through Arcade at arcadeURL, or, when
+// arcadeURL is empty, through the custom implementation alone, and log to the returned buffer.
+func customServicesWithLog(t *testing.T, arcadeURL string, custom services.Implementation) (*services.WalletServices, *bytes.Buffer) {
+	t.Helper()
+	config := defs.DefaultServicesConfig(defs.NetworkTestnet)
+	config.ArcConfig.Enabled = false
+	config.ArcGorillaPoolConfig.Enabled = false
+	config.WhatsOnChain.Enabled = false
+	config.Bitails.Enabled = false
+	config.BHS.Enabled = false
+	config.ChaintracksClient.Enabled = false
+	config.Arcade.Enabled = arcadeURL != ""
+	config.Arcade.URL = arcadeURL
+	config.Arcade.EventsURL = arcadeURL
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	return services.New(logger, config, services.WithCustomImplementation("batch", custom)), &logs
+}
+
+func TestPostFromBEEF_PostEFBatchWithArcade(t *testing.T) {
+	for name, status := range map[string]int{"Arcade accepts": http.StatusOK, "Arcade fails": http.StatusInternalServerError} {
+		t.Run("a batch broadcaster is never called when "+name, func(t *testing.T) {
+			// given:
+			arcade := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_ = json.NewEncoder(w).Encode(map[string]any{"txid": "accepted", "txStatus": "SEEN_ON_NETWORK"})
+			}))
+			defer arcade.Close()
+			beef, parent, child := givenParentAndChild(t)
+			batch := &recordingBroadcaster{}
+			svc, logs := customServicesWithLog(t, arcade.URL, batch.postEFBatchOnly())
+
+			// when:
+			results, err := svc.PostFromBEEF(t.Context(), beef, []string{parent.TxID().String(), child.TxID().String()})
+
+			// then:
+			require.NoError(t, err)
+			require.NotEmpty(t, results)
+			assert.Equal(t, "Arcade", results[0].Name)
+			if status == http.StatusOK {
+				assert.NoError(t, results[0].Error)
+			}
+			assert.Empty(t, batch.batchCalls)
+
+			// and: registering it was warned about
+			assert.Contains(t, logs.String(), "PostEFBatch implementations are not used while Arcade is enabled")
+		})
+	}
+}
+
+func TestPostFromBEEF_PostEFBatchResultForAnotherTx(t *testing.T) {
+	// given: a batch broadcaster that answers in reverse order
+	beef, parent, child := givenParentAndChild(t)
+	reversed := func(_ context.Context, txs []services.EFTransaction) ([]*wdk.PostedTxID, error) {
+		results := make([]*wdk.PostedTxID, len(txs))
+		for i, tx := range txs {
+			results[len(txs)-1-i] = &wdk.PostedTxID{TxID: tx.TxID, Result: wdk.PostedTxIDResultSuccess}
+		}
+		return results, nil
+	}
+	svc, logs := customServicesWithLog(t, "", services.Implementation{PostEFBatch: reversed})
+	txIDs := []string{parent.TxID().String(), child.TxID().String()}
+
+	// when:
+	results, err := svc.PostFromBEEF(t.Context(), beef, txIDs)
+
+	// then: the results are kept, keyed by their own txid, and the mismatch is warned about
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+	assert.Equal(t, txIDs[1], results[0].PostedBEEFResult.TxIDResults[0].TxID)
+	assert.Contains(t, logs.String(), "PostEFBatch result is for another transaction than the one at its position")
+	assert.NotContains(t, logs.String(), "not used while Arcade is enabled")
 }
