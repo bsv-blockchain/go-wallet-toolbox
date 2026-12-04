@@ -90,8 +90,10 @@ the original transaction identity. An unresolved outcome is reported to the
 caller. Cross-request idempotency after a lost create response still needs a
 publicly supplied operation identity.
 
-SQL now queues the known transaction, advances eligible wallet transactions,
-and indexes unspent change in one commit. The queue operation returns the
+SQL preserves two commit points for a new delayed action. SpendTransaction
+stores the signed bytes and an unsent known transaction, which the waiting
+monitor can already recover. After verification, QueueDelayedBroadcast
+advances eligible wallet transactions and indexes unspent change together. The queue operation returns the
 observed status if another writer won. A worker takes its post claim after
 commit. The prototype implements unsigned abort and the delayed successful
 broadcast workload. The public wallet provider still uses SQL. Failure-result

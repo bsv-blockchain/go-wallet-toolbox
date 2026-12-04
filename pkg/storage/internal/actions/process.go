@@ -37,6 +37,8 @@ import (
 const transactionBatchLength = 16
 
 type process struct {
+	postMu                sync.Mutex
+	activePosts           map[string]int
 	logger                *slog.Logger
 	commissionCfg         defs.Commission
 	txRepo                TransactionsRepo
@@ -296,7 +298,7 @@ func (p *process) processNewTx(ctx context.Context, userID int, release *release
 
 	// TODO: Remove too long locking scripts (len > storage.maxOutputScript)
 
-	newTxStatus, newReqStatus := p.newStatuses(args)
+	newTxStatus, newReqStatus := entity.ProcessActionStatuses(args)
 
 	txlogger.DebugContext(
 		ctx, "Updating transaction status and raw data",
@@ -414,22 +416,6 @@ func (p *process) validateCommission(ctx context.Context, userID int, transactio
 	return nil
 }
 
-func (p *process) newStatuses(args *wdk.ProcessActionArgs) (txStatus wdk.TxStatus, reqStatus wdk.ProvenTxReqStatus) {
-	switch {
-	case args.IsNoSend:
-		reqStatus = wdk.ProvenTxStatusNoSend
-		txStatus = wdk.TxStatusNoSend
-	case args.IsDelayed:
-		reqStatus = wdk.ProvenTxStatusUnsent
-		txStatus = wdk.TxStatusUnprocessed
-	default:
-		reqStatus = wdk.ProvenTxStatusUnprocessed
-		txStatus = wdk.TxStatusUnprocessed
-	}
-
-	return txStatus, reqStatus
-}
-
 // broadcastTxs posts (or queues) the given transactions. release is the caller's compensation:
 // it stays armed until the point of no return, so any failure on the way there gives the
 // reserved inputs back. The send_waiting sweep passes a never-armed release, because a
@@ -490,6 +476,8 @@ func (p *process) broadcastTxs(ctx context.Context, txIDs []string, isDelayed bo
 	// by this call.
 	release.disarm()
 
+	finish := p.trackPostAttempts(readyToSendTxIDs)
+	defer finish()
 	toPostTxIDs, err := p.claimForPost(ctx, logger, readyToSendTxIDs, beef)
 	if err != nil {
 		return nil, err
@@ -687,6 +675,35 @@ func (p *process) setBatchForTxs(ctx context.Context, txIDs []string) error {
 	return nil
 }
 
+// Keep the durable sending claim intact. Only a post still running in this
+// provider can satisfy an explicit retry without scheduling another worker.
+func (p *process) trackPostAttempts(ids []string) func() {
+	p.postMu.Lock()
+	if p.activePosts == nil {
+		p.activePosts = make(map[string]int)
+	}
+	for _, id := range ids {
+		p.activePosts[id]++
+	}
+	p.postMu.Unlock()
+	return func() {
+		p.postMu.Lock()
+		defer p.postMu.Unlock()
+		for _, id := range ids {
+			p.activePosts[id]--
+			if p.activePosts[id] == 0 {
+				delete(p.activePosts, id)
+			}
+		}
+	}
+}
+
+func (p *process) postInProgress(id string) bool {
+	p.postMu.Lock()
+	defer p.postMu.Unlock()
+	return p.activePosts[id] > 0
+}
+
 func (p *process) processDelayedTransactions(ctx context.Context, txIDs []string, beef *transaction.Beef) ([]wdk.SendWithResult, error) {
 	sendWithResults := make([]wdk.SendWithResult, 0, len(txIDs))
 	queued := make([]string, 0, len(txIDs))
@@ -696,7 +713,8 @@ func (p *process) processDelayedTransactions(ctx context.Context, txIDs []string
 			return nil, err
 		}
 
-		if status == wdk.ProvenTxStatusUnsent {
+		// A previous post can finish inconclusively and leave the durable claim in sending.
+		if status == wdk.ProvenTxStatusUnsent || (status == wdk.ProvenTxStatusSending && !p.postInProgress(txID)) {
 			queued = append(queued, txID)
 		}
 		sendWithResults = append(sendWithResults, wdk.SendWithResult{
@@ -1062,6 +1080,8 @@ func (p *process) BackgroundBroadcast(ctx context.Context, beef *transaction.Bee
 	// The queued BEEF was built earlier, so re-claim right before posting: a transaction that
 	// was aborted (and had its inputs released) while sitting in the queue is no longer
 	// claimable and must not reach the network.
+	finish := p.trackPostAttempts(txIDs)
+	defer finish()
 	claimedTxIDs, err := p.knownTxRepo.ClaimKnownTxsForBroadcast(ctx, txIDs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to claim txs for background broadcast: %w", err)

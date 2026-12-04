@@ -7,6 +7,7 @@ import (
 	vectors "github.com/bsv-blockchain/universal-test-vectors/pkg/testabilities"
 	"github.com/stretchr/testify/require"
 
+	walletentity "github.com/bsv-blockchain/go-wallet-toolbox/pkg/entity"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/actionstore"
 	aero "github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/actionstore/aerospike"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/entity"
@@ -68,9 +69,21 @@ func TestAerospikeFundingAndRecovery(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, raw, post)
 	require.Error(t, store.Abort(ctx, 1, "process"))
+	reserveChange := func(ref string, tier wdk.UTXOStatus) error {
+		return store.FundAndSave(ctx, func(fund actionstore.Fund) (*entity.NewTx, error) {
+			result, err := fund(funder.FundArgs{UserID: 1, Basket: &walletentity.OutputBasket{Name: wdk.BasketNameForChange}, TargetSat: 1000, CurrentTxSize: 44, OutputCount: 1, IncludeSending: tier == wdk.UTXOStatusSending, Constraints: funder.Constraints{Tiers: []wdk.UTXOStatus{tier}}})
+			if err != nil {
+				return nil, err
+			}
+			return &entity.NewTx{UserID: 1, Reference: ref, Status: wdk.TxStatusUnsigned, IsOutgoing: true, ReservedOutputIDs: []uint{result.AllocatedUTXOs[0].OutputID}}, nil
+		})
+	}
+	require.NoError(t, reserveChange("child", wdk.UTXOStatusSending))
 	for range 2 {
 		require.NoError(t, store.ApplyAccepted(ctx, id))
 	}
+	require.NoError(t, store.Abort(ctx, 1, "child"))
+	require.NoError(t, reserveChange("next-child", wdk.UTXOStatusUnproven))
 	status, ok, err = store.ActionStatus(1, "process")
 	require.NoError(t, err)
 	require.True(t, ok)

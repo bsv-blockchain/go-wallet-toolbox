@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	vectors "github.com/bsv-blockchain/universal-test-vectors/pkg/testabilities"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
 	walletentity "github.com/bsv-blockchain/go-wallet-toolbox/pkg/entity"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/actionstore"
@@ -54,7 +55,8 @@ func (s sqlWorkload) QueueSigned(ctx context.Context, user int, ref string, raw 
 		return "", fmt.Errorf("missing action %s", ref)
 	}
 	id := tx.TxID().String()
-	err = s.Repos.SpendTransaction(ctx, entity.UpdatedTx{UserID: user, TransactionID: row.ID, TxID: id, TxStatus: wdk.TxStatusUnprocessed, ReqTxStatus: wdk.ProvenTxStatusUnprocessed, RawTx: raw, Tx: tx}, history.NewBuilder().ProcessAction(user))
+	walletStatus, knownStatus := entity.ProcessActionStatuses(&wdk.ProcessActionArgs{IsDelayed: true})
+	err = s.Repos.SpendTransaction(ctx, entity.UpdatedTx{UserID: user, TransactionID: row.ID, TxID: id, TxStatus: walletStatus, ReqTxStatus: knownStatus, RawTx: raw, Tx: tx}, history.NewBuilder().ProcessAction(user))
 	if err != nil {
 		return "", err
 	}
@@ -84,6 +86,7 @@ type workload struct {
 	users   []int
 	seeds   map[uint]*transaction.Transaction
 	retries *atomic.Int64
+	verify  func(context.Context, []post) error
 }
 
 func seedTx(i int) *transaction.Transaction {
@@ -96,6 +99,7 @@ func setupSQL(t testing.TB, n, wallets int) workload {
 	t.Cleanup(cleanup)
 	r := db.CreateRepositories()
 	w := workload{retries: new(atomic.Int64), store: sqlWorkload{actionstore.SQL{Repos: r, Funder: funder.NewSQL(log, r.UTXOs, feeModel, 1)}}, seeds: make(map[uint]*transaction.Transaction)}
+	w.verify = sqlVerifier(r)
 	ctx := t.Context()
 	for i := range wallets {
 		u, err := r.CreateUser(ctx, fmt.Sprintf("user-%d", i), "bench", wdk.DefaultBasketConfiguration())
@@ -122,8 +126,10 @@ func setupSQL(t testing.TB, n, wallets int) workload {
 
 func setupAero(t testing.TB, n, wallets int) workload {
 	connect, _ := startAerospike(t)
-	s := aero.New(connect(), "test", funder.NewPolicy(feeModel, 1))
+	client := connect()
+	s := aero.New(client, "test", funder.NewPolicy(feeModel, 1))
 	w := workload{retries: new(atomic.Int64), store: s, seeds: make(map[uint]*transaction.Transaction)}
+	w.verify = aeroVerifier(client, s)
 	for i := range wallets {
 		w.users = append(w.users, i+1)
 	}
@@ -137,8 +143,10 @@ func setupAero(t testing.TB, n, wallets int) workload {
 }
 
 type post struct {
-	id  string
-	raw []byte
+	user int
+	ref  string
+	id   string
+	raw  []byte
 }
 
 func (w workload) create(ctx context.Context, i int) (post, error) {
@@ -176,7 +184,7 @@ func (w workload) create(ctx context.Context, i int) (post, error) {
 		id, queueErr = w.store.QueueSigned(ctx, user, ref, raw)
 		return queueErr
 	})
-	return post{id, raw}, err
+	return post{id: id, raw: raw, ref: ref, user: user}, err
 }
 func (w workload) broadcast(ctx context.Context, p post) error {
 	var raw []byte
@@ -233,7 +241,8 @@ func BenchmarkCommittedWrites(b *testing.B) {
 func runWrites(b *testing.B, w workload, workers int) {
 	jobs := make(chan post, 32)
 	ctx := b.Context()
-	var next, completed atomic.Int64
+	var next atomic.Int64
+	posted := make([]post, b.N)
 	var foreground, background sync.WaitGroup
 	latencies := make([]time.Duration, b.N)
 	var once sync.Once
@@ -251,9 +260,6 @@ func runWrites(b *testing.B, w workload, workers int) {
 			for p := range jobs {
 				err := w.broadcast(ctx, p)
 				record(err)
-				if err == nil {
-					completed.Add(1)
-				}
 			}
 		})
 		foreground.Go(func() {
@@ -268,6 +274,7 @@ func runWrites(b *testing.B, w workload, workers int) {
 				latencies[i] = time.Since(start)
 				record(err)
 				if err == nil {
+					posted[i] = p
 					jobs <- p
 				}
 			}
@@ -280,7 +287,7 @@ func runWrites(b *testing.B, w workload, workers int) {
 	drainElapsed := time.Since(drain)
 	b.StopTimer()
 	require.NoError(b, firstErr)
-	require.EqualValues(b, b.N, completed.Load())
+	require.NoError(b, w.verify(ctx, posted))
 	slices.Sort(latencies)
 	for _, p := range []int{50, 95, 99} {
 		b.ReportMetric(float64(latencies[(len(latencies)-1)*p/100].Microseconds()), fmt.Sprintf("fg-p%d-us", p))
@@ -302,4 +309,40 @@ func (w workload) retry(ctx context.Context, fn func() error) error {
 		case <-time.After(time.Duration(attempt) * 25 * time.Millisecond):
 		}
 	}
+}
+
+func TestSQLSignedActionIsRecoverableBeforeQueuePromotion(t *testing.T) {
+	w := setupSQL(t, 1, 1)
+	r := w.store.(sqlWorkload).Repos
+	stop := errors.New("queue promotion failed")
+	updates := r.DB.Callback().Update()
+	require.NoError(t, updates.Before("gorm:update").Register("test:fail-promotion", func(tx *gorm.DB) {
+		if values, ok := tx.Statement.Dest.(map[string]any); ok && values["status"] == wdk.ProvenTxStatusUnsent {
+			tx.AddError(stop)
+		}
+	}))
+	t.Cleanup(func() { updates.Remove("test:fail-promotion") })
+	_, err := w.create(t.Context(), 0)
+	require.ErrorIs(t, err, stop)
+	rows, err := r.FindKnownTxIDsByStatuses(t.Context(), []wdk.ProvenTxReqStatus{wdk.ProvenTxStatusUnsent, wdk.ProvenTxStatusSending})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	raw, err := r.FindKnownTxRawTx(t.Context(), rows[0].TxID)
+	require.NoError(t, err)
+	require.NotEmpty(t, raw)
+}
+
+func TestWriteWorkloadRejectsSkippedAcceptance(t *testing.T) {
+	w := setupSQL(t, 1, 1)
+	p, err := w.create(t.Context(), 0)
+	require.NoError(t, err)
+	_, err = w.store.ClaimForBroadcast(t.Context(), p.id)
+	require.NoError(t, err)
+	require.Error(t, w.verify(t.Context(), []post{p}))
+	require.NoError(t, w.store.ApplyAccepted(t.Context(), p.id))
+	require.NoError(t, w.verify(t.Context(), []post{p}))
+	// Even an accepted known transaction is incomplete if its change vanished.
+	r := w.store.(sqlWorkload).Repos
+	require.NoError(t, r.DB.Where("user_id = ?", p.user).Delete(&models.UserUTXO{}).Error)
+	require.Error(t, w.verify(t.Context(), []post{p}))
 }

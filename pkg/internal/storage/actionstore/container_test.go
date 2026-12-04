@@ -37,6 +37,7 @@ func startAerospike(t testing.TB) (connect func() *as.Client, restart func()) {
 	}
 	conf, err := filepath.Abs("testdata/aerospike.conf")
 	require.NoError(t, err)
+	require.FileExists(t, conf)
 	args := []string{"run", "--detach", "--publish", "127.0.0.1::3000", "--volume", conf + ":/etc/wallet.conf:ro"}
 	if file := os.Getenv("AEROSPIKE_FEATURES_FILE"); file != "" {
 		abs, err := filepath.Abs(file)

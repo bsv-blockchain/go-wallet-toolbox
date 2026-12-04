@@ -71,14 +71,15 @@ func (s *Store) Pending(ctx context.Context) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		for offset := 0; ; offset += 128 {
+		ids, err = appendPendingPages(ids, func(lower string) ([]any, error) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			record, ae := s.client.Operate(nil, key, as.MapGetByIndexRangeCountOp(entries, offset, 128, as.MapReturnType.KEY))
+			op := as.MapGetByKeyRelativeIndexRangeCountOp(entries, lower, 0, pendingPageSize, as.MapReturnType.KEY)
+			record, ae := s.client.Operate(nil, key, op)
 			if ae != nil {
 				if ae.Matches(types.KEY_NOT_FOUND_ERROR) {
-					break
+					return nil, nil
 				}
 				return nil, ae
 			}
@@ -86,19 +87,38 @@ func (s *Store) Pending(ctx context.Context) ([]string, error) {
 			if !ok {
 				return nil, fmt.Errorf("invalid pending index %T", record.Bins[entries])
 			}
-			for _, item := range page {
-				id, ok := item.(string)
-				if !ok {
-					return nil, errors.New("invalid pending transaction ID")
-				}
-				ids = append(ids, id)
-			}
-			if len(page) < 128 {
-				break
-			}
+			return page, nil
+		})
+		if err != nil {
+			return nil, err
 		}
 	}
 	return ids, nil
+}
+
+const pendingPageSize = 128
+
+func appendPendingPages(ids []string, read func(lower string) ([]any, error)) ([]string, error) {
+	lower := ""
+	for {
+		page, err := read(lower)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range page {
+			id, ok := item.(string)
+			if !ok {
+				return nil, errors.New("invalid pending transaction ID")
+			}
+			ids = append(ids, id)
+		}
+		if len(page) < pendingPageSize {
+			return ids, nil
+		}
+		// Fixed-length hex IDs have no proper prefixes in the map. Starting
+		// past this exact key also works if the last item was acknowledged.
+		lower = ids[len(ids)-1] + "!"
+	}
 }
 
 // QueueSigned persists a signed transaction after the caller's wallet and
@@ -227,10 +247,11 @@ func (s *Store) advanceOutputs(w *as.WritePolicy, a action, tier wdk.UTXOStatus)
 		if !exists {
 			return fmt.Errorf("action output %d is missing", id)
 		}
-		if c.SpentBy != "" || c.Status == tier {
+		if c.Status == tier {
 			continue
 		}
-		if c.Status != "" && c.Basket != "" && c.Satoshis > 0 {
+		available := c.SpentBy == "" && c.Basket != "" && c.Satoshis > 0
+		if available && c.Status != "" {
 			if err = s.index(w, c, false); err != nil {
 				return err
 			}
@@ -242,7 +263,7 @@ func (s *Store) advanceOutputs(w *as.WritePolicy, a action, tier wdk.UTXOStatus)
 		if err = s.put(w, key, c, false); err != nil {
 			return err
 		}
-		if tier != "" && c.Basket != "" && c.Satoshis > 0 {
+		if available && tier != "" {
 			if err = s.index(w, c, true); err != nil {
 				return err
 			}

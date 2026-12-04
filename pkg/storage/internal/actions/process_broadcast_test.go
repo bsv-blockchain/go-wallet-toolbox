@@ -12,6 +12,7 @@ import (
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/entity"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/logging"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/storage/internal/service"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 )
 
@@ -278,4 +279,42 @@ func TestBroadcastTxs_Post(t *testing.T) {
 		assert.Equal(t, 1, fx.rec.count("bump"))
 		assert.False(t, fx.release.armed, "the transaction may already be on the network")
 	})
+}
+
+func (r *broadcastKnownTxRepo) QueueDelayedBroadcast(_ context.Context, id string) (wdk.ProvenTxReqStatus, error) {
+	return r.statuses[id], nil
+}
+
+func TestDelayedRetrySchedulesSendingTransaction(t *testing.T) {
+	for _, path := range []string{"foreground", "background"} {
+		t.Run(path, func(t *testing.T) {
+			tx := newBroadcastTx(1)
+			id := tx.TxID().String()
+			ids := []string{id}
+			f := newBroadcastFixture(t, []*transaction.Transaction{tx}, broadcastFixtureOpts{
+				scripts: stubScriptsVerifier{ok: true}, postErr: errors.New("post outcome unknown"),
+			})
+			f.knownTx.statuses[id] = wdk.ProvenTxStatusSending
+			queue := service.NewBackgroundBroadcaster(t.Context(), f.process.logger, f.process, nil, service.Sizing{})
+			t.Cleanup(func() { queue.Stop(context.Background()) })
+			f.process.backgroundBroadcaster = queue
+			retry := func() int {
+				t.Helper()
+				_, err := f.process.processDelayedTransactions(t.Context(), ids, f.knownTx.beef)
+				require.NoError(t, err)
+				depth, _ := queue.QueueStats()
+				return depth
+			}
+			f.services.onPost = func() { require.Zero(t, retry(), "retry while the post is active") }
+			var err error
+			if path == "background" {
+				_, err = f.process.BackgroundBroadcast(t.Context(), f.knownTx.beef, ids)
+			} else {
+				_, err = f.process.broadcastTxs(t.Context(), ids, false, f.release)
+			}
+			require.ErrorIs(t, err, f.services.postErr)
+			require.Equal(t, 1, f.rec.count("post"))
+			require.Equal(t, 1, retry(), "retry after the inconclusive post exits")
+		})
+	}
 }
