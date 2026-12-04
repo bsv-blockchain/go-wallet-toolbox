@@ -64,7 +64,7 @@ type KnownTxRepo interface {
 	FindKnownTxIDsByStatuses(ctx context.Context, txStatus []wdk.ProvenTxReqStatus, opts ...queryopts.Options) ([]*entity.KnownTxForStatusSync, error)
 	// FindKnownTxIDsReadyForStatusSync skips reorged txs whose proof was cleared less than
 	// reorgReproveDelay ago (zero disables the delay).
-	FindKnownTxIDsReadyForStatusSync(ctx context.Context, txStatus []wdk.ProvenTxReqStatus, reorgReproveDelay time.Duration, opts ...queryopts.Options) ([]*entity.KnownTxForStatusSync, error)
+	FindKnownTxIDsReadyForStatusSync(ctx context.Context, txStatus []wdk.ProvenTxReqStatus, reorgReproveDelay time.Duration, broadcastBefore *time.Time, opts ...queryopts.Options) ([]*entity.KnownTxForStatusSync, error)
 	FindKnownTxIDsByStatusesNeedingFailureReview(ctx context.Context, txStatus []wdk.ProvenTxReqStatus, limit int) ([]*entity.KnownTxForStatusSync, error)
 	GetBEEFForTxID(ctx context.Context, txID string, opts ...entity.GetBEEFOption) (*transaction.Beef, error)
 	UpdateKnownTxAsMined(ctx context.Context, provenTxAsMined *entity.KnownTxAsMined) error
@@ -91,8 +91,22 @@ type KnownTxRepo interface {
 	// AdvanceKnownTxToBroadcasted atomically advances a tx to the post-broadcast state
 	// (KnownTx -> unmined guarded by skipForStatuses FIRST; Transactions -> unproven and
 	// UTXOs for spendable change outputs only when the guarded transition applied). Returns
-	// applied=false (and writes nothing) when the guard held.
-	AdvanceKnownTxToBroadcasted(ctx context.Context, txID string, skipForStatuses []wdk.ProvenTxReqStatus, txNotes []history.Builder) (bool, error)
+	// applied=false (and writes nothing) when the guard held. A tx that was requeued for
+	// rebroadcast moves to unproven only when networkEvidence is true.
+	AdvanceKnownTxToBroadcasted(ctx context.Context, txID string, skipForStatuses []wdk.ProvenTxReqStatus, txNotes []history.Builder, networkEvidence bool) (bool, error)
+	// IsRequeuedForRebroadcast reports whether the tx was put back in the rebroadcast queue
+	// after a broadcast at least once (rebroadcast_attempts > 0). Such a tx, and its
+	// change, stay 'sending' until there is network evidence for it.
+	IsRequeuedForRebroadcast(ctx context.Context, txID string) (bool, error)
+	// IsAwaitingNetworkEvidence reports whether the tx was requeued and no network evidence
+	// has promoted it since: an existing user's copy is still 'sending' and none is
+	// 'unproven' or 'completed'. Unlike IsRequeuedForRebroadcast it turns false once
+	// evidence arrives.
+	IsAwaitingNetworkEvidence(ctx context.Context, txID string) (bool, error)
+	// PromoteRequeuedTxOnNetworkEvidence moves a requeued tx that is back in flight from
+	// 'sending' to 'unproven', with its change, once the network is seen to have it.
+	// applied=false for a tx that was never requeued or is not 'sending'.
+	PromoteRequeuedTxOnNetworkEvidence(ctx context.Context, txID string, txNotes []history.Builder) (bool, error)
 	// RequeueKnownTxForRebroadcast atomically demotes an in-flight broadcast tx back to the
 	// rebroadcast queue (KnownTx -> unsent with rebroadcast_attempts+1, or terminal invalid
 	// when the budget is exhausted), guarded by fromStatuses inside the UPDATE. Returns the

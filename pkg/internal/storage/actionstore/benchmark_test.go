@@ -69,7 +69,7 @@ func (s sqlWorkload) ClaimForBroadcast(ctx context.Context, id string) ([]byte, 
 	return s.Repos.FindKnownTxRawTx(ctx, id)
 }
 func (s sqlWorkload) ApplyAccepted(ctx context.Context, id string) error {
-	applied, err := s.Repos.AdvanceKnownTxToBroadcasted(ctx, id, wdk.ProvenTxReqBeyondBroadcastStageStatuses, nil)
+	applied, err := s.Repos.AdvanceKnownTxToBroadcasted(ctx, id, wdk.ProvenTxReqBeyondBroadcastStageStatuses, nil, true)
 	if err != nil {
 		return err
 	}
