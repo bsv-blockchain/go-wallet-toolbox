@@ -272,9 +272,13 @@ func (s *Store) advanceOutputs(w *as.WritePolicy, a action, tier wdk.UTXOStatus)
 	return nil
 }
 
-// A sending record remains eligible for crash recovery. Network posting is
-// at-least-once by Bitcoin txid. A claim prevents a subsequent abort from
-// releasing inputs for a transaction that may have reached the network.
+// ClaimForBroadcast moves the known transaction id from unsent or sending to
+// sending and returns its signed bytes for the post. It returns nil bytes and
+// no error when the transaction is missing or in any other status, and the
+// caller must not post it then. A sending record remains eligible for crash
+// recovery. Network posting is at-least-once by Bitcoin txid. A claim prevents
+// a subsequent abort from releasing inputs for a transaction that may have
+// reached the network.
 func (s *Store) ClaimForBroadcast(ctx context.Context, id string) ([]byte, error) {
 	key, ferr := s.knownKey(id)
 	if ferr != nil {
@@ -300,6 +304,11 @@ func (s *Store) ClaimForBroadcast(ctx context.Context, id string) ([]byte, error
 	return raw, nil
 }
 
+// ApplyAccepted records network acceptance of the claimed transaction id. It
+// moves every owning action still in sending to unproven, re-indexes their
+// available change at the unproven tier, marks the known transaction unmined
+// and removes it from the pending queue. It does nothing when the known
+// transaction is missing or not in sending.
 func (s *Store) ApplyAccepted(ctx context.Context, id string) error {
 	key, ferr := s.knownKey(id)
 	if ferr != nil {
@@ -335,6 +344,10 @@ func (s *Store) ApplyAccepted(ctx context.Context, id string) error {
 	})
 }
 
+// Abort cancels the unsigned outgoing action ref owned by user. It releases
+// the action's inputs and returns indexed ones to the funding index at their
+// current tier. It fails with wdk.ErrNotAbortableAction once the action was
+// signed, and with an error when one of its outputs already has a spend.
 func (s *Store) Abort(ctx context.Context, user int, ref string) error {
 	o := owner{user, ref}
 	return s.transact(ctx, func(w *as.WritePolicy) (*as.Key, error) {

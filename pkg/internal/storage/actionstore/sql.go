@@ -9,11 +9,17 @@ import (
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/repo"
 )
 
+// SQL is the Writer backed by the GORM repositories the provider uses.
 type SQL struct {
 	Funder *funder.SQL
 	Repos  *repo.Repositories
 }
 
+// FundAndSave runs build inside one database transaction. Funding selects and
+// locks inputs through that transaction, and the built action is inserted with
+// its outputs and input reservations before commit. Any error from build or the
+// insert rolls the whole attempt back. A concurrent reservation of a selected
+// input surfaces as wdk.ErrUTXOContention, which the caller may retry.
 func (s SQL) FundAndSave(ctx context.Context, build Build) error {
 	return s.Repos.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		action, err := build(func(args funder.FundArgs) (*funder.Result, error) {

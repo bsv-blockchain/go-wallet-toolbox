@@ -79,11 +79,15 @@ type Candidates interface {
 	Sweep(ctx context.Context, args FundArgs) ([]Candidate, error)
 }
 
+// Policy holds the backend-independent fee and change rules used to fund an
+// action. The change output cap can be updated at runtime.
 type Policy struct {
 	feeCalculator         *feeCalc
 	maxChangeOutputsPerTx atomic.Uint64
 }
 
+// NewPolicy builds a Policy from the fee model and the per-transaction change
+// output cap. A Constraints.MaxChangeOutputs value overrides the cap per call.
 func NewPolicy(model defs.FeeModel, maxChange uint64) *Policy {
 	p := &Policy{feeCalculator: newFeeCalculator(model)}
 	p.SetMaxChangeOutputsPerTx(maxChange)
@@ -241,6 +245,12 @@ func (s sqlCandidates) Sweep(ctx context.Context, args FundArgs) ([]Candidate, e
 	return sqlCandidatesFromRows(pool.all()), nil
 }
 
+// Fund selects inputs that cover args.TargetSat plus fees and sizes the change.
+// It allocates priority outputs first, then either every eligible coin for a
+// sweep or bounded best-fit picks from coins, tier by tier. coins must read
+// from the caller's write attempt: Fund reserves nothing itself, so the caller
+// claims the returned AllocatedUTXOs in the same attempt. It returns
+// wdk.ErrNotEnoughFunds when the eligible coins cannot cover the target.
 func (f *Policy) Fund(ctx context.Context, args FundArgs, coins Candidates) (*Result, error) {
 	maxChangeOutputs := f.maxChangeOutputsPerTx.Load()
 	if args.Constraints.MaxChangeOutputs > 0 {

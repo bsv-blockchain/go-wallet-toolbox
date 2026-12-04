@@ -21,12 +21,17 @@ import (
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 )
 
+// Store is the experimental Writer and delayed-broadcast lifecycle on one
+// Aerospike strong-consistency namespace. Every mutation runs in a multi-record
+// transaction.
 type Store struct {
 	client    *as.Client
 	namespace string
 	policy    *funder.Policy
 }
 
+// New returns a Store that keeps its records in namespace, which must use
+// strong consistency, and funds actions with policy.
 func New(client *as.Client, namespace string, policy *funder.Policy) *Store {
 	return &Store{client: client, namespace: namespace, policy: policy}
 }
@@ -150,6 +155,13 @@ func outputID(user int, ref string, vout uint32) uint {
 	return uint(binary.BigEndian.Uint64(h[:8]) >> 1)
 }
 
+// FundAndSave runs build in one multi-record transaction. Funding discovers
+// candidates from the funding index outside the transaction. The commit then
+// rechecks every claimed input, removes its index entry, marks it spent by the
+// action, and creates the action and its output records. A changed or already
+// spent input fails the attempt with wdk.ErrUTXOContention. An in-doubt commit
+// is resolved before returning, and an unresolved one is not reported as
+// contention.
 func (s *Store) FundAndSave(ctx context.Context, build actionstore.Build) error {
 	return s.transact(ctx, func(w *as.WritePolicy) (*as.Key, error) {
 		var selected map[uint]coin
@@ -252,6 +264,8 @@ func (s *Store) SeedMined(ctx context.Context, user int, basket string, source w
 	})
 }
 
+// ActionStatus reads the status of the action ref owned by user. The boolean
+// is false when no such action exists.
 func (s *Store) ActionStatus(user int, ref string) (wdk.TxStatus, bool, error) {
 	key, err := s.walletKey("wallet_action", user, ref)
 	if err != nil {
