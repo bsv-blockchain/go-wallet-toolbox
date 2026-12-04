@@ -185,26 +185,46 @@ func (d discovery) Sweep(ctx context.Context, args funder.FundArgs) ([]funder.Ca
 			if err != nil {
 				return nil, err
 			}
-			const size = 128
-			for offset := 0; ; offset += size {
-				page, err := d.page(ctx, key, as.MapGetByIndexRangeCountOp(entries, offset, size, as.MapReturnType.KEY_VALUE))
-				if err != nil {
-					return nil, err
+			err = sweepPages(func(lower string) ([]funder.Candidate, error) {
+				return d.page(ctx, key, as.MapGetByKeyRelativeIndexRangeCountOp(entries, lower, 0, sweepPageSize, as.MapReturnType.KEY_VALUE))
+			}, func(c funder.Candidate) {
+				if _, seen := d.seen[c.OutputID]; seen || slices.Contains(args.ForbiddenOutputIDs, c.OutputID) {
+					return
 				}
-				for _, c := range page {
-					if _, seen := d.seen[c.OutputID]; seen || slices.Contains(args.ForbiddenOutputIDs, c.OutputID) {
-						continue
-					}
-					d.seen[c.OutputID] = coin{Candidate: c, UserID: args.UserID, Basket: args.Basket.Name, Status: tier}
-					coins = append(coins, c)
-				}
-				if len(page) < size {
-					break
-				}
+				d.seen[c.OutputID] = coin{Candidate: c, UserID: args.UserID, Basket: args.Basket.Name, Status: tier}
+				coins = append(coins, c)
+			})
+			if err != nil {
+				return nil, err
 			}
 		}
 		slices.SortFunc(coins, order)
 		result = append(result, coins...)
 	}
 	return result, nil
+}
+
+const sweepPageSize = 128
+
+// sweepPages reads one funding shard in key order. The reads run outside the
+// write transaction, so other writers can claim coins between pages. Each page
+// starts after the last key returned rather than at an offset, so a removal
+// cannot shift an unread coin into the range already read.
+func sweepPages(read func(lower string) ([]funder.Candidate, error), visit func(funder.Candidate)) error {
+	lower := ""
+	for {
+		page, err := read(lower)
+		if err != nil {
+			return err
+		}
+		for _, c := range page {
+			visit(c)
+		}
+		if len(page) < sweepPageSize {
+			return nil
+		}
+		// Keys are fixed-width hex, and '!' sorts below every hex digit.
+		last := page[len(page)-1]
+		lower = position(last.Satoshis, last.OutputID) + "!"
+	}
 }
