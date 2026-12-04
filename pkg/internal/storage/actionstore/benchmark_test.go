@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -299,14 +300,17 @@ func runWrites(b *testing.B, w workload, workers int) {
 func (w workload) retry(ctx context.Context, fn func() error) error {
 	for attempt := 1; ; attempt++ {
 		err := fn()
-		if !errors.Is(err, wdk.ErrUTXOContention) || attempt >= 3 {
+		// Writers share a handful of queue records, so contention is the
+		// workload. Retry with jittered backoff and a budget that outlasts it.
+		if !errors.Is(err, wdk.ErrUTXOContention) || attempt >= 20 {
 			return err
 		}
 		w.retries.Add(1)
+		backoff := time.Duration(min(attempt, 8)) * 25 * time.Millisecond
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Duration(attempt) * 25 * time.Millisecond):
+		case <-time.After(backoff/2 + rand.N(backoff/2+1)):
 		}
 	}
 }

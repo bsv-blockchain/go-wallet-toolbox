@@ -143,8 +143,14 @@ var KnownTxClaimableForBroadcastStatuses = []wdk.ProvenTxReqStatus{
 // unspent wallet change in one commit. An abort or post claim that wins the
 // KnownTx row first must never be undone by a delayed producer.
 func (p *KnownTx) QueueDelayedBroadcast(ctx context.Context, txID string) (wdk.ProvenTxReqStatus, error) {
+	var err error
+	ctx, span := tracing.StartTracing(ctx, "Repository-KnownTx-QueueDelayedBroadcast", attribute.String("TxID", txID))
+	defer func() {
+		tracing.EndTracing(span, err)
+	}()
+
 	status := wdk.ProvenTxStatusUnsent
-	err := runInTransaction(ctx, p.db, p.retry, func(tx *gorm.DB) error {
+	err = runInTransaction(ctx, p.db, p.retry, func(tx *gorm.DB) error {
 		result := tx.Model(&models.KnownTx{}).
 			Where("tx_id = ? AND status IN ?", txID, []wdk.ProvenTxReqStatus{
 				wdk.ProvenTxStatusUnprocessed, wdk.ProvenTxStatusUnsent, wdk.ProvenTxStatusNoSend,
@@ -172,7 +178,7 @@ func (p *KnownTx) QueueDelayedBroadcast(ctx context.Context, txID string) (wdk.P
 			Update(statusColumn, wdk.TxStatusSending).Error; err != nil {
 			return err
 		}
-		return indexSendingChange(ctx, genquery.Use(tx), txID)
+		return indexSendingChange(ctx, p.query.BindTx(tx), txID)
 	})
 	if err != nil {
 		return "", fmt.Errorf("queue delayed broadcast for %s: %w", txID, err)
