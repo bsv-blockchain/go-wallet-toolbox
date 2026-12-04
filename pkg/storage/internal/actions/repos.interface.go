@@ -57,6 +57,7 @@ type TransactionsRepo interface {
 }
 
 type KnownTxRepo interface {
+	QueueDelayedBroadcast(ctx context.Context, txID string) (wdk.ProvenTxReqStatus, error)
 	UpsertKnownTx(ctx context.Context, req *entity.UpsertKnownTx, txNote history.Builder) error
 	FindKnownTxRawTx(ctx context.Context, txID string) ([]byte, error)
 	FindKnownTxStatuses(ctx context.Context, txIDs ...string) (map[string]wdk.ProvenTxReqStatus, error)
@@ -126,7 +127,6 @@ type CommissionRepo interface {
 type UTXORepo interface {
 	UnreserveUTXOsByTransactionID(ctx context.Context, transactionID uint) error
 	CreateUTXOForSpendableOutputsByTxID(ctx context.Context, txID string) error
-	MakeChangeSpendableAndIndexByTxID(ctx context.Context, txID string) error
 }
 
 type Providers interface {

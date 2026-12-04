@@ -96,7 +96,7 @@ func postgresDialector(cfg defs.Database) gorm.Dialector {
 	}
 
 	return postgres.New(postgres.Config{
-		PreferSimpleProtocol: true, // turn to TRUE to disable implicit prepared statement usage
+		PreferSimpleProtocol: !cfg.PostgreSQL.ExtendedProtocol,
 		WithoutReturning:     false,
 		DSN:                  dsn,
 	})

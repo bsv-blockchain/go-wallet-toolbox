@@ -3,6 +3,8 @@ package dbfixtures
 import (
 	"crypto/rand"
 	"fmt"
+	"log/slog"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -32,8 +34,12 @@ func DBConfigForTests() defs.Database {
 	case *testmode.PostgresMode:
 		{
 			dbConfig.Engine = defs.DBTypePostgres
+			dbConfig.PostgreSQL.ExtendedProtocol = os.Getenv("TEST_DB_EXTENDED_PROTOCOL") == "1"
 			dbConfig.PostgreSQL.DBName = mode.DBName
 			dbConfig.PostgreSQL.Host = mode.Host
+			if mode.Port != "" {
+				dbConfig.PostgreSQL.Port = mode.Port
+			}
 			dbConfig.PostgreSQL.User = mode.User
 			dbConfig.PostgreSQL.Password = mode.Password
 			dbConfig.PostgreSQL.SslMode = "disable" // local/CI test postgres runs without TLS
@@ -55,6 +61,12 @@ type DBConfigModifier func(config *defs.Database)
 // Under TEST_DB_MODE=postgres, each call gets its own Postgres schema (isolated from other
 // concurrently running tests) which is dropped by the returned cleanup func.
 func TestDatabase(t testing.TB, configModifiers ...DBConfigModifier) (db *database.Database, cleanup func()) {
+	return TestDatabaseWithLogger(t, logging.NewTestLogger(t), configModifiers...)
+}
+
+// TestDatabaseWithLogger creates an isolated test database with the supplied logger.
+func TestDatabaseWithLogger(t testing.TB, logger *slog.Logger, configModifiers ...DBConfigModifier) (db *database.Database, cleanup func()) {
+	t.Helper()
 	dbConfig := DBConfigForTests()
 	for _, modifier := range configModifiers {
 		modifier(&dbConfig)
@@ -66,7 +78,6 @@ func TestDatabase(t testing.TB, configModifiers ...DBConfigModifier) (db *databa
 		dbConfig.PostgreSQL.Schema = schema
 	}
 
-	logger := logging.NewTestLogger(t)
 	db, err := database.NewDatabase(dbConfig, logger)
 	require.NoError(t, err)
 	repos := db.CreateRepositories()

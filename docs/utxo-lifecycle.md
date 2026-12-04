@@ -91,7 +91,7 @@ race. `ErrProvidedInputConflict` means the caller asked to spend something alrea
 which no retry can fix.
 
 Index rows are created when a change output is made spendable, promoted by
-`MakeChangeSpendableAndIndexByTxID` or `CreateUTXOForSpendableOutputsByTxID`, restored by
+`QueueDelayedBroadcast` or `CreateUTXOForSpendableOutputsByTxID`, restored by
 `RecreateSpentOutputs`, and deleted on successful spend or on relinquish. The partial
 index `idx_user_utxos_claim` covers `WHERE reserved_by_id IS NULL`, which is the claim
 path.
@@ -130,13 +130,12 @@ sequenceDiagram
     Storage->>Repo: FindOutputsByTransactionID, FindCommission
     Note over Storage: status must be unsigned or unprocessed,<br/>outgoing, with input_beef
     Storage->>Repo: SpendTransaction — statuses, rawTx, outputs
+    Note over Storage,Repo: for a new delayed action, the waiting monitor can now recover the signed bytes as unsent
 
     alt noSend
         Storage-->>Act: no broadcast
     else delayed
-        Storage->>Repo: UpdateKnownTxStatus unsent
-        Storage->>Repo: UpdateTransactionStatusByTxID sending, expects unprocessed
-        Storage->>Repo: MakeChangeSpendableAndIndexByTxID
+        Storage->>Repo: QueueDelayedBroadcast — retain unsent, promote wallet to sending, index change
         Note over Storage,Repo: change is claimable at queue time
     else immediate
         Storage->>Repo: ClaimKnownTxsForBroadcast
@@ -148,6 +147,11 @@ sequenceDiagram
         Storage->>Repo: CreateUTXOForSpendableOutputsByTxID on success only
     end
 ```
+
+An explicit delayed retry of a transaction still marked `sending` schedules
+another worker when this provider has finished its previous post. Each provider
+tracks its own active attempts. Providers sharing a database can both post the
+same transaction ID, as can a worker recovering after a crash.
 
 Broadcast outcomes:
 

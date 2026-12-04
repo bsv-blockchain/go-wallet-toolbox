@@ -65,6 +65,9 @@ type SQLite struct {
 type PostgreSQL struct {
 	SQLCommon `mapstructure:",squash"`
 
+	// ExtendedProtocol enables pgx implicit prepared statements for this connection.
+	ExtendedProtocol bool `mapstructure:"extended_protocol"`
+
 	// ssl mode  [disable|allow|prefer|require|verify-ca|verify-full]. Will default to disable if not provided
 	SslMode string `mapstructure:"ssl_mode"`
 
