@@ -704,6 +704,16 @@ func (p *process) postInProgress(id string) bool {
 	return p.activePosts[id] > 0
 }
 
+// delayedSendWithResultStatus is the sendWith result for a transaction a delayed call queued. A
+// reorged transaction is waiting for a new proof and is not dead, so it reports sending.
+// Terminal failures (invalidTx, doubleSpend) stay failed.
+func delayedSendWithResultStatus(status wdk.ProvenTxReqStatus) wdk.SendWithResultStatus {
+	if status == wdk.ProvenTxStatusReorg {
+		return wdk.SendWithResultStatusSending
+	}
+	return status.SendWithResultStatus()
+}
+
 func (p *process) processDelayedTransactions(ctx context.Context, txIDs []string, beef *transaction.Beef) ([]wdk.SendWithResult, error) {
 	sendWithResults := make([]wdk.SendWithResult, 0, len(txIDs))
 	queued := make([]string, 0, len(txIDs))
@@ -719,7 +729,7 @@ func (p *process) processDelayedTransactions(ctx context.Context, txIDs []string
 		}
 		sendWithResults = append(sendWithResults, wdk.SendWithResult{
 			TxID:   primitives.TXIDHexString(txID),
-			Status: status.SendWithResultStatus(),
+			Status: delayedSendWithResultStatus(status),
 		})
 	}
 

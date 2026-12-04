@@ -318,3 +318,35 @@ func TestDelayedRetrySchedulesSendingTransaction(t *testing.T) {
 		})
 	}
 }
+
+// A delayed sendWith used to answer sending for everything it queued. A reorged
+// transaction is waiting for a new proof, so it must not be reported as failed.
+func TestDelayedSendWithResultStatus(t *testing.T) {
+	for _, tc := range []struct {
+		status wdk.ProvenTxReqStatus
+		want   wdk.SendWithResultStatus
+	}{
+		{wdk.ProvenTxStatusUnsent, wdk.SendWithResultStatusSending},
+		{wdk.ProvenTxStatusSending, wdk.SendWithResultStatusSending},
+		{wdk.ProvenTxStatusReorg, wdk.SendWithResultStatusSending},
+		{wdk.ProvenTxStatusUnmined, wdk.SendWithResultStatusUnproven},
+		{wdk.ProvenTxStatusInvalid, wdk.SendWithResultStatusFailed},
+		{wdk.ProvenTxStatusDoubleSpend, wdk.SendWithResultStatusFailed},
+	} {
+		t.Run(string(tc.status), func(t *testing.T) {
+			tx := newBroadcastTx(1)
+			id := tx.TxID().String()
+			f := newBroadcastFixture(t, []*transaction.Transaction{tx}, broadcastFixtureOpts{scripts: stubScriptsVerifier{ok: true}})
+			f.knownTx.statuses[id] = tc.status
+			queue := service.NewBackgroundBroadcaster(t.Context(), f.process.logger, f.process, nil, service.Sizing{})
+			t.Cleanup(func() { queue.Stop(context.Background()) })
+			f.process.backgroundBroadcaster = queue
+
+			results, err := f.process.processDelayedTransactions(t.Context(), []string{id}, f.knownTx.beef)
+
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			require.Equal(t, tc.want, results[0].Status)
+		})
+	}
+}

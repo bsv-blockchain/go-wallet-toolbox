@@ -184,13 +184,9 @@ func (s *Store) FundAndSave(ctx context.Context, build actionstore.Build) error 
 			if err != nil {
 				return nil, err
 			}
-			sats, err := out.Satoshis.UInt64()
+			c, err := newCoin(tx.UserID, id, out)
 			if err != nil {
 				return nil, err
-			}
-			c := coin{UserID: tx.UserID, Candidate: funder.Candidate{OutputID: id, Satoshis: sats, EstimatedInputSize: txutils.EstimatedInputSizeByType(out.Type)}}
-			if out.Change && out.BasketName != nil {
-				c.Basket = *out.BasketName
 			}
 			if err = s.put(w, key, c, true); err != nil {
 				return nil, err
@@ -267,3 +263,19 @@ func (s *Store) ActionStatus(user int, ref string) (wdk.TxStatus, bool, error) {
 }
 
 var _ actionstore.Writer = (*Store)(nil)
+
+// newCoin builds the coin record for one output of a new action. Only change
+// is indexed for funding, so only change gets an input size. Caller and
+// commission outputs are typed custom and txutils panics when sizing those.
+func newCoin(userID int, id uint, out *entity.NewOutput) (coin, error) {
+	sats, err := out.Satoshis.UInt64()
+	if err != nil {
+		return coin{}, err
+	}
+	c := coin{UserID: userID, Candidate: funder.Candidate{OutputID: id, Satoshis: sats}}
+	if out.Change && out.BasketName != nil {
+		c.Basket = *out.BasketName
+		c.EstimatedInputSize = txutils.EstimatedInputSizeByType(out.Type)
+	}
+	return c, nil
+}

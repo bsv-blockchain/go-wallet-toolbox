@@ -58,7 +58,10 @@ func checkFundingContract(t *testing.T, f fixture) {
 			ids = append(ids, coin.OutputID)
 		}
 		require.ElementsMatch(t, []uint{f.first, f.second}, ids)
-		return &entity.NewTx{UserID: f.user, Reference: "funded", Status: wdk.TxStatusUnsigned, IsOutgoing: true, ReservedOutputIDs: ids, SpentOutputIDs: ids}, nil
+		// create.go types caller and commission outputs as custom, so every
+		// backend has to accept them alongside change.
+		custom := &entity.NewOutput{Vout: 0, Satoshis: 1000, Type: wdk.OutputTypeCustom}
+		return &entity.NewTx{UserID: f.user, Reference: "funded", Status: wdk.TxStatusUnsigned, IsOutgoing: true, ReservedOutputIDs: ids, SpentOutputIDs: ids, Outputs: []*entity.NewOutput{custom}}, nil
 	}))
 	require.True(t, f.actionExists(f.user, "funded"))
 	require.False(t, f.actionExists(f.other, "funded"))
