@@ -192,16 +192,16 @@ func (p *process) claimKnownTxs(ctx context.Context, readyToSendTxIDs []string) 
 			// Raw statements, not a nested gorm Transaction: the dialectors discard the errors of
 			// SavePoint/RollbackTo, and a failed ROLLBACK TO leaves the batch transaction aborted.
 			tx := scope.Tx.WithContext(ctx)
-			if err := tx.Exec("SAVEPOINT claim_attempts").Error; err != nil {
-				return fmt.Errorf("failed to open savepoint for attempts bump: %w", err)
+			if spErr := tx.Exec("SAVEPOINT claim_attempts").Error; spErr != nil {
+				return fmt.Errorf("failed to open savepoint for attempts bump: %w", spErr)
 			}
 			bumpErr := knownTxRepo.IncreaseKnownTxAttemptsForTxIDs(ctx, claimed)
 			if bumpErr == nil {
 				claim.attemptsCounted = true
 				return nil
 			}
-			if err := tx.Exec("ROLLBACK TO SAVEPOINT claim_attempts").Error; err != nil {
-				return fmt.Errorf("failed to roll back attempts bump (%w): %w", bumpErr, err)
+			if rbErr := tx.Exec("ROLLBACK TO SAVEPOINT claim_attempts").Error; rbErr != nil {
+				return fmt.Errorf("failed to roll back attempts bump (%w): %w", bumpErr, rbErr)
 			}
 			if dbretry.Retryable(bumpErr) {
 				// Fail the unit so the committer runs it solo, where the bump is retried.

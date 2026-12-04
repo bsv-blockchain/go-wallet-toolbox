@@ -609,6 +609,7 @@ func TestCommitter_DeferredSQLiteBatchWithAStaleSnapshotRunsSolo(t *testing.T) {
 // COMMIT of an aborted transaction, or panics when panicVal is set.
 type commitRollbackPool struct {
 	*sql.DB
+
 	panicVal any
 }
 
@@ -622,6 +623,7 @@ func (p commitRollbackPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (g
 
 type commitRollbackTx struct {
 	*sql.Tx
+
 	panicVal any
 }
 
@@ -629,7 +631,7 @@ func (t *commitRollbackTx) Commit() error {
 	if t.panicVal != nil {
 		panic(t.panicVal)
 	}
-	_ = t.Tx.Rollback()
+	_ = t.Rollback()
 	return fmt.Errorf("commit: %w", pgx.ErrTxCommitRollback)
 }
 
