@@ -72,8 +72,8 @@ func (s *Store) Pending(ctx context.Context) ([]string, error) {
 			return nil, err
 		}
 		ids, err = appendPendingPages(ids, func(lower string) ([]any, error) {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
 			}
 			op := as.MapGetByKeyRelativeIndexRangeCountOp(entries, lower, 0, pendingPageSize, as.MapReturnType.KEY)
 			record, ae := s.client.Operate(nil, key, op)
@@ -124,17 +124,17 @@ func appendPendingPages(ids []string, read func(lower string) ([]any, error)) ([
 // QueueSigned persists a signed transaction after the caller's wallet and
 // script checks. No network post takes place inside this operation.
 func (s *Store) QueueSigned(ctx context.Context, user int, ref string, raw []byte) (string, error) {
-	tx, err := transaction.NewTransactionFromBytes(raw)
-	if err != nil {
-		return "", err
+	tx, ferr := transaction.NewTransactionFromBytes(raw)
+	if ferr != nil {
+		return "", ferr
 	}
 	id := tx.TxID().String()
-	knownKey, err := s.knownKey(id)
-	if err != nil {
-		return "", err
+	knownKey, ferr := s.knownKey(id)
+	if ferr != nil {
+		return "", ferr
 	}
 	o := owner{user, ref}
-	err = s.transact(ctx, func(w *as.WritePolicy) (*as.Key, error) {
+	ferr = s.transact(ctx, func(w *as.WritePolicy) (*as.Key, error) {
 		key, a, err := s.resolveAction(w, o)
 		if err != nil {
 			return nil, err
@@ -157,14 +157,14 @@ func (s *Store) QueueSigned(ctx context.Context, user int, ref string, raw []byt
 			inputs[outpoint] = true
 		}
 		for _, id := range a.Tx.SpentOutputIDs {
-			k, err := s.coinKey(user, id)
-			if err != nil {
-				return nil, err
+			k, lerr := s.coinKey(user, id)
+			if lerr != nil {
+				return nil, lerr
 			}
 			var c coin
-			ok, err := s.get(w.Txn, k, &c)
-			if err != nil {
-				return nil, err
+			ok, lerr := s.get(w.Txn, k, &c)
+			if lerr != nil {
+				return nil, lerr
 			}
 			if !ok || c.SpentBy != ref || !inputs[c.Source] {
 				return nil, errors.New("signed transaction does not spend reserved input")
@@ -178,8 +178,8 @@ func (s *Store) QueueSigned(ctx context.Context, user int, ref string, raw []byt
 				return nil, fmt.Errorf("invalid action vout %d", out.Vout)
 			}
 			signed := tx.Outputs[out.Vout]
-			sats, err := out.Satoshis.UInt64()
-			if err != nil || signed.Satoshis != sats {
+			sats, lerr := out.Satoshis.UInt64()
+			if lerr != nil || signed.Satoshis != sats {
 				return nil, fmt.Errorf("signed output %d value differs from action", out.Vout)
 			}
 			script := primitives.HexString(fmt.Sprintf("%x", signed.LockingScript.Bytes()))
@@ -187,12 +187,12 @@ func (s *Store) QueueSigned(ctx context.Context, user int, ref string, raw []byt
 				return nil, fmt.Errorf("signed output %d script differs from action", out.Vout)
 			}
 			out.LockingScript = &script
-			k, err := s.walletKey("wallet_outpoint", user, fmt.Sprintf("%s.%d", id, out.Vout))
-			if err != nil {
-				return nil, err
+			k, lerr := s.walletKey("wallet_outpoint", user, fmt.Sprintf("%s.%d", id, out.Vout))
+			if lerr != nil {
+				return nil, lerr
 			}
-			if err = s.put(w, k, a.OutputIDs[i], true); err != nil {
-				return nil, err
+			if lerr = s.put(w, k, a.OutputIDs[i], true); lerr != nil {
+				return nil, lerr
 			}
 		}
 
@@ -209,7 +209,7 @@ func (s *Store) QueueSigned(ctx context.Context, user int, ref string, raw []byt
 		}
 		tier := wdk.UTXOStatusSending
 		a.Tx.Status = wdk.TxStatusSending
-		switch known.Status {
+		switch known.Status { //nolint:exhaustive // default rejects every other status
 		case wdk.ProvenTxStatusUnsent, wdk.ProvenTxStatusSending:
 			if err = s.setPending(w, id, true); err != nil {
 				return nil, err
@@ -230,7 +230,7 @@ func (s *Store) QueueSigned(ctx context.Context, user int, ref string, raw []byt
 		}
 		return key, s.put(w, key, a, false)
 	})
-	return id, err
+	return id, ferr
 }
 
 func (s *Store) advanceOutputs(w *as.WritePolicy, a action, tier wdk.UTXOStatus) error {
@@ -276,12 +276,12 @@ func (s *Store) advanceOutputs(w *as.WritePolicy, a action, tier wdk.UTXOStatus)
 // at-least-once by Bitcoin txid. A claim prevents a subsequent abort from
 // releasing inputs for a transaction that may have reached the network.
 func (s *Store) ClaimForBroadcast(ctx context.Context, id string) ([]byte, error) {
-	key, err := s.knownKey(id)
-	if err != nil {
-		return nil, err
+	key, ferr := s.knownKey(id)
+	if ferr != nil {
+		return nil, ferr
 	}
 	var raw []byte
-	err = s.transact(ctx, func(w *as.WritePolicy) (*as.Key, error) {
+	ferr = s.transact(ctx, func(w *as.WritePolicy) (*as.Key, error) {
 		var k knownTx
 		ok, err := s.get(w.Txn, key, &k)
 		if err != nil || !ok {
@@ -294,16 +294,16 @@ func (s *Store) ClaimForBroadcast(ctx context.Context, id string) ([]byte, error
 		raw = k.Raw
 		return key, s.put(w, key, k, false)
 	})
-	if err != nil {
-		return nil, err
+	if ferr != nil {
+		return nil, ferr
 	}
 	return raw, nil
 }
 
 func (s *Store) ApplyAccepted(ctx context.Context, id string) error {
-	key, err := s.knownKey(id)
-	if err != nil {
-		return err
+	key, ferr := s.knownKey(id)
+	if ferr != nil {
+		return ferr
 	}
 	return s.transact(ctx, func(w *as.WritePolicy) (*as.Key, error) {
 		var k knownTx
@@ -312,19 +312,19 @@ func (s *Store) ApplyAccepted(ctx context.Context, id string) error {
 			return nil, err
 		}
 		for _, o := range k.Owners {
-			actionKey, a, err := s.resolveAction(w, o)
-			if err != nil {
-				return nil, err
+			actionKey, a, lerr := s.resolveAction(w, o)
+			if lerr != nil {
+				return nil, lerr
 			}
 			if a.Tx.Status != wdk.TxStatusSending {
 				continue
 			}
 			a.Tx.Status = wdk.TxStatusUnproven
-			if err = s.advanceOutputs(w, a, wdk.UTXOStatusUnproven); err != nil {
-				return nil, err
+			if lerr = s.advanceOutputs(w, a, wdk.UTXOStatusUnproven); lerr != nil {
+				return nil, lerr
 			}
-			if err = s.put(w, actionKey, a, false); err != nil {
-				return nil, err
+			if lerr = s.put(w, actionKey, a, false); lerr != nil {
+				return nil, lerr
 			}
 		}
 		k.Status = wdk.ProvenTxStatusUnmined
@@ -349,14 +349,14 @@ func (s *Store) Abort(ctx context.Context, user int, ref string) error {
 		}
 
 		for _, id := range a.OutputIDs {
-			ck, err := s.coinKey(user, id)
-			if err != nil {
-				return nil, err
+			ck, lerr := s.coinKey(user, id)
+			if lerr != nil {
+				return nil, lerr
 			}
 			var c coin
-			ok, err := s.get(w.Txn, ck, &c)
-			if err != nil {
-				return nil, err
+			ok, lerr := s.get(w.Txn, ck, &c)
+			if lerr != nil {
+				return nil, lerr
 			}
 			if !ok || c.SpentBy != "" {
 				return nil, errors.New("created output is missing or has a dependent spend")
@@ -368,25 +368,25 @@ func (s *Store) Abort(ctx context.Context, user int, ref string) error {
 		inputs := slices.Concat(a.Tx.SpentOutputIDs, a.Tx.ReservedOutputIDs)
 		slices.Sort(inputs)
 		for _, id := range slices.Compact(inputs) {
-			ck, err := s.coinKey(user, id)
-			if err != nil {
-				return nil, err
+			ck, lerr := s.coinKey(user, id)
+			if lerr != nil {
+				return nil, lerr
 			}
 			var c coin
-			ok, err := s.get(w.Txn, ck, &c)
-			if err != nil {
-				return nil, err
+			ok, lerr := s.get(w.Txn, ck, &c)
+			if lerr != nil {
+				return nil, lerr
 			}
 			if !ok || c.SpentBy != ref {
 				return nil, fmt.Errorf("input %d claim changed", id)
 			}
 			c.SpentBy = ""
-			if err = s.put(w, ck, c, false); err != nil {
-				return nil, err
+			if lerr = s.put(w, ck, c, false); lerr != nil {
+				return nil, lerr
 			}
 			if c.Basket != "" && c.Status != "" {
-				if err = s.index(w, c, true); err != nil {
-					return nil, err
+				if lerr = s.index(w, c, true); lerr != nil {
+					return nil, lerr
 				}
 			}
 		}

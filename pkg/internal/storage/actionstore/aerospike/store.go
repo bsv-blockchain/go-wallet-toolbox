@@ -119,7 +119,7 @@ func resolveCommit(tx *as.Txn, commit func(*as.Txn) (as.CommitStatus, as.Error),
 		return nil
 	}
 	// Never wrap a contention sentinel on an uncertain outcome.
-	return fmt.Errorf("commit outcome unresolved for Aerospike transaction %d: %v", tx.Id(), retryErr)
+	return fmt.Errorf("commit outcome unresolved for Aerospike transaction %d: %w", tx.Id(), retryErr)
 }
 
 func contention(err error) error {
@@ -127,13 +127,13 @@ func contention(err error) error {
 	if errors.As(err, &verified) {
 		for _, record := range verified.VerifyRecords {
 			if record != nil && record.ResultCode == types.MRT_VERSION_MISMATCH {
-				return fmt.Errorf("%w: %v", wdk.ErrUTXOContention, err)
+				return fmt.Errorf("%w: %w", wdk.ErrUTXOContention, err)
 			}
 		}
 	}
 	var ae as.Error
 	if errors.As(err, &ae) && ae.Matches(types.MRT_BLOCKED, types.MRT_VERSION_MISMATCH) {
-		return fmt.Errorf("%w: %v", wdk.ErrUTXOContention, err)
+		return fmt.Errorf("%w: %w", wdk.ErrUTXOContention, err)
 	}
 	return err
 }
@@ -180,7 +180,7 @@ func (s *Store) FundAndSave(ctx context.Context, build actionstore.Build) error 
 		a := action{Tx: *tx}
 		for _, out := range tx.Outputs {
 			id := outputID(tx.UserID, tx.Reference, out.Vout)
-			key, err := s.coinKey(tx.UserID, id)
+			ck, err := s.coinKey(tx.UserID, id)
 			if err != nil {
 				return nil, err
 			}
@@ -188,7 +188,7 @@ func (s *Store) FundAndSave(ctx context.Context, build actionstore.Build) error 
 			if err != nil {
 				return nil, err
 			}
-			if err = s.put(w, key, c, true); err != nil {
+			if err = s.put(w, ck, c, true); err != nil {
 				return nil, err
 			}
 			a.OutputIDs = append(a.OutputIDs, id)

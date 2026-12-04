@@ -41,8 +41,8 @@ func TestQueueDelayedBroadcast(t *testing.T) {
 				Outputs: []*entity.NewOutput{{BasketName: &basket, Change: true, Satoshis: 100, Type: wdk.OutputTypeP2PKH}},
 			}))
 			for range 2 {
-				got, err := repos.QueueDelayedBroadcast(ctx, txID)
-				require.NoError(t, err)
+				got, queueErr := repos.QueueDelayedBroadcast(ctx, txID)
+				require.NoError(t, queueErr)
 				require.Equal(t, tc.want, got)
 			}
 			var known models.KnownTx
@@ -81,7 +81,7 @@ func TestQueueDelayedBroadcastRollsBackOnIndexError(t *testing.T) {
 	const hook = "test:delayed-output-error"
 	require.NoError(t, db.DB.Callback().Update().Before("gorm:update").Register(hook, func(tx *gorm.DB) {
 		if tx.Statement.Table == "bsv_outputs" {
-			tx.AddError(injected)
+			_ = tx.AddError(injected)
 		}
 	}))
 	defer func() { require.NoError(t, db.DB.Callback().Update().Remove(hook)) }()

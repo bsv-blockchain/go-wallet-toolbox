@@ -64,6 +64,7 @@ func (s sqlWorkload) QueueSigned(ctx context.Context, user int, ref string, raw 
 	_, err = s.Repos.QueueDelayedBroadcast(ctx, id)
 	return id, err
 }
+
 func (s sqlWorkload) ClaimForBroadcast(ctx context.Context, id string) ([]byte, error) {
 	ids, err := s.Repos.ClaimKnownTxsForBroadcast(ctx, []string{id})
 	if err != nil || len(ids) == 0 {
@@ -71,6 +72,7 @@ func (s sqlWorkload) ClaimForBroadcast(ctx context.Context, id string) ([]byte, 
 	}
 	return s.Repos.FindKnownTxRawTx(ctx, id)
 }
+
 func (s sqlWorkload) ApplyAccepted(ctx context.Context, id string) error {
 	applied, err := s.Repos.AdvanceKnownTxToBroadcasted(ctx, id, wdk.ProvenTxReqBeyondBroadcastStageStatuses, nil, true)
 	if err != nil {
@@ -91,7 +93,7 @@ type workload struct {
 }
 
 func seedTx(i int) *transaction.Transaction {
-	return vectors.GivenTX().WithRecipient(vectors.Alice).WithInput(uint64(21000 + i)).WithP2PKHOutput(20000).TX()
+	return vectors.GivenTX().WithRecipient(vectors.Alice).WithInput(uint64(21000 + i)).WithP2PKHOutput(20000).TX() //nolint:gosec // test index is non-negative
 }
 
 func setupSQL(t testing.TB, n, wallets int) workload {
@@ -112,8 +114,10 @@ func setupSQL(t testing.TB, n, wallets int) workload {
 		tx := seedTx(i)
 		id := tx.TxID().String()
 		user := w.users[i%wallets]
-		require.NoError(t, r.CreateTransaction(ctx, &entity.NewTx{UserID: user, Reference: fmt.Sprintf("seed-%d", i), TxID: &id, Status: wdk.TxStatusCompleted, UTXOStatus: wdk.UTXOStatusMined,
-			Outputs: []*entity.NewOutput{{Vout: 0, BasketName: &basket, Change: true, Spendable: true, Satoshis: 20000, Type: wdk.OutputTypeP2PKH}}}))
+		require.NoError(t, r.CreateTransaction(ctx, &entity.NewTx{
+			UserID: user, Reference: fmt.Sprintf("seed-%d", i), TxID: &id, Status: wdk.TxStatusCompleted, UTXOStatus: wdk.UTXOStatusMined,
+			Outputs: []*entity.NewOutput{{Vout: 0, BasketName: &basket, Change: true, Spendable: true, Satoshis: 20000, Type: wdk.OutputTypeP2PKH}},
+		}))
 		out, err := r.FindOutput(ctx, user, wdk.OutPoint{TxID: id, Vout: 0})
 		require.NoError(t, err)
 		require.NotNil(t, out)
@@ -171,8 +175,10 @@ func (w workload) create(ctx context.Context, i int) (post, error) {
 				return nil, fmt.Errorf("unexpected selected input %d", id)
 			}
 			change = result.ChangeAmount.MustUInt64()
-			return &entity.NewTx{UserID: user, Reference: ref, Status: wdk.TxStatusUnsigned, IsOutgoing: true, ReservedOutputIDs: []uint{id}, SpentOutputIDs: []uint{id},
-				Outputs: []*entity.NewOutput{{Vout: 0, Satoshis: 19000, Type: wdk.OutputTypeP2PKH}, {Vout: 1, Satoshis: result.ChangeAmount, BasketName: &basket, Change: true, Type: wdk.OutputTypeP2PKH}}}, nil
+			return &entity.NewTx{
+				UserID: user, Reference: ref, Status: wdk.TxStatusUnsigned, IsOutgoing: true, ReservedOutputIDs: []uint{id}, SpentOutputIDs: []uint{id},
+				Outputs: []*entity.NewOutput{{Vout: 0, Satoshis: 19000, Type: wdk.OutputTypeP2PKH}, {Vout: 1, Satoshis: result.ChangeAmount, BasketName: &basket, Change: true, Type: wdk.OutputTypeP2PKH}},
+			}, nil
 		})
 	})
 	if err != nil {
@@ -187,6 +193,7 @@ func (w workload) create(ctx context.Context, i int) (post, error) {
 	})
 	return post{id: id, raw: raw, ref: ref, user: user}, err
 }
+
 func (w workload) broadcast(ctx context.Context, p post) error {
 	var raw []byte
 	err := w.retry(ctx, func() error {
@@ -310,7 +317,7 @@ func (w workload) retry(ctx context.Context, fn func() error) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(backoff/2 + rand.N(backoff/2+1)):
+		case <-time.After(backoff/2 + rand.N(backoff/2+1)): //nolint:gosec // retry jitter, not security
 		}
 	}
 }
@@ -322,10 +329,10 @@ func TestSQLSignedActionIsRecoverableBeforeQueuePromotion(t *testing.T) {
 	updates := r.DB.Callback().Update()
 	require.NoError(t, updates.Before("gorm:update").Register("test:fail-promotion", func(tx *gorm.DB) {
 		if values, ok := tx.Statement.Dest.(map[string]any); ok && values["status"] == wdk.ProvenTxStatusUnsent {
-			tx.AddError(stop)
+			_ = tx.AddError(stop)
 		}
 	}))
-	t.Cleanup(func() { updates.Remove("test:fail-promotion") })
+	t.Cleanup(func() { _ = updates.Remove("test:fail-promotion") })
 	_, err := w.create(t.Context(), 0)
 	require.ErrorIs(t, err, stop)
 	rows, err := r.FindKnownTxIDsByStatuses(t.Context(), []wdk.ProvenTxReqStatus{wdk.ProvenTxStatusUnsent, wdk.ProvenTxStatusSending})

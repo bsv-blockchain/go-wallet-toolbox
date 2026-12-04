@@ -163,8 +163,8 @@ func (p *KnownTx) QueueDelayedBroadcast(ctx context.Context, txID string) (wdk.P
 
 		if result.RowsAffected == 0 {
 			var known models.KnownTx
-			if err := tx.Select("status").First(&known, "tx_id = ?", txID).Error; err != nil {
-				return err
+			if e := tx.Select("status").First(&known, "tx_id = ?", txID).Error; e != nil {
+				return e
 			}
 			status = known.Status
 			// MySQL can report zero changed rows for an already-unsent row.
@@ -173,10 +173,10 @@ func (p *KnownTx) QueueDelayedBroadcast(ctx context.Context, txID string) (wdk.P
 			}
 		}
 		status = wdk.ProvenTxStatusUnsent
-		if err := tx.Model(&models.Transaction{}).
+		if e := tx.Model(&models.Transaction{}).
 			Where("tx_id = ? AND status = ?", txID, wdk.TxStatusUnprocessed).
-			Update(statusColumn, wdk.TxStatusSending).Error; err != nil {
-			return err
+			Update(statusColumn, wdk.TxStatusSending).Error; e != nil {
+			return e
 		}
 		return indexSendingChange(ctx, p.query.BindTx(tx), txID)
 	})

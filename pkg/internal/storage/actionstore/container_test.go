@@ -2,6 +2,7 @@ package actionstore_test
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -27,9 +28,10 @@ func startAerospike(t testing.TB) (connect func() *as.Client, restart func()) {
 	defer cancel()
 	docker := func(ctx context.Context, args ...string) string {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "docker", args...)
+		cmd := exec.CommandContext(ctx, "docker", args...) //nolint:gosec // arguments are built by this test
 		out, err := cmd.Output()
-		if e, ok := err.(*exec.ExitError); ok {
+		e := &exec.ExitError{}
+		if errors.As(err, &e) {
 			t.Fatalf("docker %s: %s", args[0], e.Stderr)
 		}
 		require.NoError(t, err)

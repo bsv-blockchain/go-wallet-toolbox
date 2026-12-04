@@ -168,8 +168,8 @@ func runPostgresBenchmarkAction(ctx context.Context, manager *storage.WalletStor
 	if err != nil {
 		return "", fmt.Errorf("assemble: %w", err)
 	}
-	if err := signed.Sign(); err != nil {
-		return "", fmt.Errorf("sign: %w", err)
+	if signErr := signed.Sign(); signErr != nil {
+		return "", fmt.Errorf("sign: %w", signErr)
 	}
 	txID := signed.Transaction.TxID().String()
 	result, err := manager.ProcessAction(ctx, wdk.ProcessActionArgs{
@@ -177,7 +177,7 @@ func runPostgresBenchmarkAction(ctx context.Context, manager *storage.WalletStor
 		IsDelayed: true,
 		Reference: to.Ptr(created.Reference),
 		TxID:      to.Ptr(primitives.TXIDHexString(txID)),
-		RawTx:     signed.Transaction.Bytes(),
+		RawTx:     signed.Bytes(),
 	})
 	if err != nil {
 		return "", fmt.Errorf("process: %w", err)
@@ -229,10 +229,11 @@ func postgresBenchmarkAncestry(b *testing.B, depth int) []models.KnownTx {
 	parent.MerklePath = &proof
 	emptyBEEF, err := transaction.NewBeefV2().Bytes()
 	require.NoError(b, err)
-	rows := []models.KnownTx{{
+	rows := make([]models.KnownTx, 0, 1+depth)
+	rows = append(rows, models.KnownTx{
 		TxID: rootID, Status: wdk.ProvenTxStatusCompleted, RawTx: parent.Bytes(),
 		InputBeef: emptyBEEF, MerklePath: proof.Bytes(), BlockHeight: &proof.BlockHeight,
-	}}
+	})
 	for range depth {
 		inputBEEF, err := parent.BEEF()
 		require.NoError(b, err)

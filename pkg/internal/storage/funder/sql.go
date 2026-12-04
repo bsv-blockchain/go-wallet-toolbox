@@ -92,6 +92,7 @@ func NewPolicy(model defs.FeeModel, maxChange uint64) *Policy {
 
 type SQL struct {
 	*Policy
+
 	logger         *slog.Logger
 	utxoRepository UTXORepository
 }

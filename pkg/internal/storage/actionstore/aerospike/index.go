@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 
@@ -19,8 +20,10 @@ import (
 // Each ordered map indexes a wallet/basket/status shard by fixed-width
 // (satoshis, output ID). A relative-index read bounds the network response.
 // Four shards are a prototype parameter for the hot-wallet comparison.
-const shards = 4
-const entries = "coins"
+const (
+	shards  = 4
+	entries = "coins"
+)
 
 var ordered = as.NewMapPolicy(as.MapOrder.KEY_ORDERED, as.MapWriteMode.UPDATE)
 
@@ -28,6 +31,7 @@ func position(sats uint64, id uint) string { return fmt.Sprintf("%016x%016x", sa
 
 type coin struct {
 	funder.Candidate
+
 	UserID  int
 	Basket  string
 	Status  wdk.UTXOStatus
@@ -47,7 +51,7 @@ func (s *Store) index(w *as.WritePolicy, c coin, add bool) error {
 	member := position(c.Satoshis, c.OutputID)
 	op := as.MapRemoveByKeyOp(entries, member, as.MapReturnType.NONE)
 	if add {
-		op = as.MapPutOp(ordered, entries, member, int64(c.EstimatedInputSize))
+		op = as.MapPutOp(ordered, entries, member, int64(c.EstimatedInputSize)) //nolint:gosec // an input size is a few hundred bytes
 	}
 	_, err = s.client.Operate(w, key, op)
 	return err
@@ -55,6 +59,7 @@ func (s *Store) index(w *as.WritePolicy, c coin, add bool) error {
 
 type discovery struct {
 	*Store
+
 	// Only coins actually selected for a successful funding pass are rechecked
 	// at claim time. Other candidates may change while building the action.
 	seen map[uint]coin
@@ -81,20 +86,36 @@ func (d discovery) page(ctx context.Context, key *as.Key, op *as.Operation) ([]f
 	for _, pair := range pairs {
 		key, ok := pair.Key.(string)
 		size, valid := pair.Value.(int)
-		if !ok || len(key) != 32 || !valid || size <= 0 {
+		if !ok || !valid {
 			return nil, fmt.Errorf("invalid funding index entry")
 		}
-		sats, e := strconv.ParseUint(key[:16], 16, 64)
+		c, e := parseEntry(key, size)
 		if e != nil {
 			return nil, e
 		}
-		id, e := strconv.ParseUint(key[16:], 16, strconv.IntSize)
-		if e != nil {
-			return nil, e
-		}
-		coins = append(coins, funder.Candidate{OutputID: uint(id), Satoshis: sats, EstimatedInputSize: uint64(size)})
+		coins = append(coins, c)
 	}
 	return coins, nil
+}
+
+// parseEntry is the inverse of position. Satoshi values are signed 64-bit
+// everywhere else in the wallet, so a larger value is a corrupt index entry.
+func parseEntry(key string, size int) (funder.Candidate, error) {
+	if len(key) != 32 || size <= 0 {
+		return funder.Candidate{}, fmt.Errorf("invalid funding index entry")
+	}
+	sats, err := strconv.ParseUint(key[:16], 16, 64)
+	if err != nil {
+		return funder.Candidate{}, err
+	}
+	if sats > math.MaxInt64 {
+		return funder.Candidate{}, fmt.Errorf("funding index entry has %d satoshis", sats)
+	}
+	id, err := strconv.ParseUint(key[16:], 16, strconv.IntSize)
+	if err != nil {
+		return funder.Candidate{}, err
+	}
+	return funder.Candidate{OutputID: uint(id), Satoshis: sats, EstimatedInputSize: uint64(size)}, nil
 }
 
 func order(a, b funder.Candidate) int {

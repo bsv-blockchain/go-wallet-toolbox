@@ -31,10 +31,10 @@ func startPostgresBenchmarkProfile(b *testing.B, db *gorm.DB) func() {
 		return func() {}
 	}
 
-	require.NoError(b, os.MkdirAll(dir, 0o755))
+	require.NoError(b, os.MkdirAll(dir, 0o750)) //nolint:gosec // directory comes from a benchmark env var
 	name := strings.ReplaceAll(b.Name(), "/", "-") + fmt.Sprintf("-%dx", b.N)
 	profilePath := filepath.Join(dir, name+".cpu.pprof")
-	cpuProfile, err := os.Create(profilePath)
+	cpuProfile, err := os.Create(profilePath) //nolint:gosec // path comes from a benchmark env var
 	require.NoError(b, err)
 
 	before := readPostgresBenchmarkStatements(b, db)
@@ -90,7 +90,7 @@ func startPostgresBenchmarkProfile(b *testing.B, db *gorm.DB) func() {
 		for _, statement := range deltas {
 			fmt.Fprintf(&report, "\n%.3f ms across %d calls\n%s\n", statement.ExecMillis, statement.Calls, statement.Query)
 		}
-		require.NoError(b, os.WriteFile(filepath.Join(dir, name+".postgres.txt"), []byte(report.String()), 0o644))
+		require.NoError(b, os.WriteFile(filepath.Join(dir, name+".postgres.txt"), []byte(report.String()), 0o600)) //nolint:gosec // path is under the benchmark env var directory
 	}
 }
 

@@ -9,7 +9,7 @@ import (
 )
 
 func TestPendingShardSurvivesAcknowledgementsBetweenPages(t *testing.T) {
-	var entries []string
+	entries := make([]string, 0, 257)
 	for i := range 257 {
 		entries = append(entries, fmt.Sprintf("%064x", i))
 	}

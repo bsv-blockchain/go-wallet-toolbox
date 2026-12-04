@@ -23,7 +23,7 @@ func TestAerospikeFundingAndRecovery(t *testing.T) {
 	ctx := t.Context()
 	signed := vectors.GivenTX().WithInput(20000).WithP2PKHOutput(19000).TX()
 	seed := func(id uint) {
-		source := wdk.OutPoint{TxID: signed.Inputs[0].SourceTXID.String(), Vout: uint32(id - 1)}
+		source := wdk.OutPoint{TxID: signed.Inputs[0].SourceTXID.String(), Vout: uint32(id - 1)} //nolint:gosec // test ids are small
 		require.NoError(t, store.SeedMined(ctx, 1, wdk.BasketNameForChange, source, funder.Candidate{OutputID: id, Satoshis: 20000, EstimatedInputSize: txutils.P2PKHEstimatedInputSize}))
 	}
 	seed(1)
@@ -41,7 +41,8 @@ func TestAerospikeFundingAndRecovery(t *testing.T) {
 		t.Helper()
 		require.NoError(t, store.FundAndSave(ctx, func(actionstore.Fund) (*entity.NewTx, error) {
 			basket := wdk.BasketNameForChange
-			return &entity.NewTx{UserID: 1, Reference: ref, Status: wdk.TxStatusUnsigned, IsOutgoing: true, ReservedOutputIDs: []uint{id}, SpentOutputIDs: []uint{id},
+			return &entity.NewTx{
+				UserID: 1, Reference: ref, Status: wdk.TxStatusUnsigned, IsOutgoing: true, ReservedOutputIDs: []uint{id}, SpentOutputIDs: []uint{id},
 				Outputs: []*entity.NewOutput{{Vout: 0, Satoshis: 19000, Change: true, BasketName: &basket, Type: wdk.OutputTypeP2PKH}},
 			}, nil
 		}))
@@ -71,9 +72,9 @@ func TestAerospikeFundingAndRecovery(t *testing.T) {
 	require.Error(t, store.Abort(ctx, 1, "process"))
 	reserveChange := func(ref string, tier wdk.UTXOStatus) error {
 		return store.FundAndSave(ctx, func(fund actionstore.Fund) (*entity.NewTx, error) {
-			result, err := fund(funder.FundArgs{UserID: 1, Basket: &walletentity.OutputBasket{Name: wdk.BasketNameForChange}, TargetSat: 1000, CurrentTxSize: 44, OutputCount: 1, IncludeSending: tier == wdk.UTXOStatusSending, Constraints: funder.Constraints{Tiers: []wdk.UTXOStatus{tier}}})
-			if err != nil {
-				return nil, err
+			result, fundErr := fund(funder.FundArgs{UserID: 1, Basket: &walletentity.OutputBasket{Name: wdk.BasketNameForChange}, TargetSat: 1000, CurrentTxSize: 44, OutputCount: 1, IncludeSending: tier == wdk.UTXOStatusSending, Constraints: funder.Constraints{Tiers: []wdk.UTXOStatus{tier}}})
+			if fundErr != nil {
+				return nil, fundErr
 			}
 			return &entity.NewTx{UserID: 1, Reference: ref, Status: wdk.TxStatusUnsigned, IsOutgoing: true, ReservedOutputIDs: []uint{result.AllocatedUTXOs[0].OutputID}}, nil
 		})
