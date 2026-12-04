@@ -23,7 +23,7 @@ type eventProvingStorage struct {
 	provenPerEvent int
 }
 
-func (s *eventProvingStorage) ProcessExternalTxStatusUpdate(_ context.Context, ev wdk.BroadcastStatusEvent) ([]wdk.TxSynchronizedStatus, error) {
+func (s *eventProvingStorage) ProcessExternalTxStatusUpdate(_ context.Context, ev wdk.BroadcastStatusEvent) (*wdk.ExternalTxStatusUpdateResult, error) {
 	results := make([]wdk.TxSynchronizedStatus, 0, s.provenPerEvent)
 	for i := range s.provenPerEvent {
 		results = append(results, wdk.TxSynchronizedStatus{
@@ -31,7 +31,7 @@ func (s *eventProvingStorage) ProcessExternalTxStatusUpdate(_ context.Context, e
 			Status: wdk.ProvenTxStatusCompleted,
 		})
 	}
-	return results, nil
+	return &wdk.ExternalTxStatusUpdateResult{Known: true, Synchronized: results}, nil
 }
 
 // chanStreamer forwards the events sent on its channel until the stream context ends.

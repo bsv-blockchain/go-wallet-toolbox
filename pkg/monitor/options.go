@@ -10,6 +10,8 @@ import (
 type DaemonEventOptions struct {
 	onTxBroadcasted chan<- wdk.CurrentTxStatus
 	onTxProven      chan<- wdk.CurrentTxStatus
+	// onBroadcasterStatus receives every raw broadcaster status event for known txs.
+	onBroadcasterStatus chan<- wdk.CurrentTxStatus
 
 	onReorg <-chan *chaintracks.ReorgEvent
 	onTip   <-chan *chaintracks.BlockHeader
@@ -60,6 +62,25 @@ func WithBroadcastedTxChannel(ch chan<- wdk.CurrentTxStatus) func(*DaemonEventOp
 func WithProvenTxChannel(ch chan<- wdk.CurrentTxStatus) func(*DaemonEventOptions) {
 	return func(o *DaemonEventOptions) {
 		o.onTxProven = ch
+	}
+}
+
+// WithBroadcasterStatusChannel sets the channel for broadcaster lifecycle updates
+// (e.g. Arcade SSE RECEIVED, SEEN_ON_NETWORK, MINED, IMMUTABLE, REJECTED), mapped to
+// StandardizedTxStatus by BroadcastStatusEvent.StandardizedStatus. One event is published
+// for every stream event concerning a transaction known to the storage, whether or not it
+// changed the stored state. It requires WithBroadcastEventStream.
+//
+// The channel has the same element type as WithBroadcastedTxChannel and
+// WithProvenTxChannel, so one channel can be passed to all of them; the events then arrive
+// in a single order and the reader tells them apart by Status.
+//
+// Events are never dropped and the monitor never waits for the reader: events the
+// channel cannot take yet are buffered in memory and delivered in order. The caller
+// owns the channel and may close it once Daemon.Stop has returned.
+func WithBroadcasterStatusChannel(ch chan<- wdk.CurrentTxStatus) func(*DaemonEventOptions) {
+	return func(o *DaemonEventOptions) {
+		o.onBroadcasterStatus = ch
 	}
 }
 

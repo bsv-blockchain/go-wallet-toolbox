@@ -347,3 +347,61 @@ func TestSendWaitingTransactions_BroadcastsInCreationOrder(t *testing.T) {
 	// and: every waiting transaction reached ARC, oldest first.
 	assert.Equal(t, createdOrder, given.Provider().ARC().PostedTxIDs()[postsBeforeSweep:])
 }
+
+// A stream event that advances the tx while send_waiting's POST is in flight owns the
+// "broadcasted" report; the late POST result is left out of the results the monitor publishes.
+func TestSendWaitingTransactions_ResultSkippedAfterStreamAdvancedTx(t *testing.T) {
+	// given:
+	given, cleanup := testabilities.Given(t)
+	defer cleanup()
+	activeStorage := given.Provider().
+		WithRandomizer(randomizer.NewTestRandomizer()).
+		GORM()
+
+	// and: a tx whose first post failed, so it waits for send_waiting.
+	_, signedTx := given.Action(activeStorage).
+		WithDelayedBroadcast().
+		WillFailOnBroadcast().
+		Processed()
+	txID := signedTx.TxID().String()
+
+	// and: the next POST blocks once it reaches ARC.
+	transport := given.Provider().Transport()
+	postsBefore := transport.GetTotalCallCount()
+	given.Provider().ARC().HoldBroadcasting()
+
+	// when:
+	type sendResult struct {
+		res *wdk.ProcessActionResult
+		err error
+	}
+	done := make(chan sendResult, 1)
+	go func() {
+		res, err := activeStorage.SendWaitingTransactions(t.Context(), -time.Minute)
+		done <- sendResult{res, err}
+	}()
+
+	// and: the stream reports the tx before the POST returns.
+	require.Eventually(t, func() bool { return transport.GetTotalCallCount() > postsBefore }, 5*time.Second, time.Millisecond)
+	streamResult, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+		TxID:   txID,
+		Status: "SEEN_ON_NETWORK",
+	})
+	require.NoError(t, err)
+	given.Provider().ARC().ReleaseBroadcasting()
+	sent := <-done
+
+	// then: the stream reports "broadcasted"...
+	require.Len(t, streamResult.Synchronized, 1)
+	assert.Equal(t, wdk.TxUpdateStatusBroadcasted, streamResult.Synchronized[0].Status.ToStandardizedStatus())
+
+	// and: send_waiting does not report it again.
+	require.NoError(t, sent.err)
+	require.NotNil(t, sent.res)
+	for _, res := range sent.res.NotDelayedResults {
+		assert.NotEqual(t, txID, res.TxID.String(), "the skipped POST result must not be published")
+	}
+
+	// and:
+	testabilities.ThenDBState(t, activeStorage).HasKnownTX(txID).WithStatus(wdk.ProvenTxStatusUnmined)
+}

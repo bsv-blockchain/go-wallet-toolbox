@@ -47,7 +47,9 @@ type Daemon struct {
 	// are acquired in Start and released (drained) in Stop.
 	txBroadcastedEvents *eventqueue.Queue[wdk.CurrentTxStatus]
 	txProvenEvents      *eventqueue.Queue[wdk.CurrentTxStatus]
-	releaseEvents       []func(ctx context.Context)
+	// broadcasterStatusEvents feeds the raw broadcaster status subscriber channel.
+	broadcasterStatusEvents *eventqueue.Queue[wdk.CurrentTxStatus]
+	releaseEvents           []func(ctx context.Context)
 
 	// cancelHandlers stops the event handler goroutines started in Start, and
 	// handlers tracks them (and the per-tip goroutines they spawn) so Stop can
@@ -63,6 +65,8 @@ type EventChannels struct {
 	// Outbound channels:
 	OnTxBroadcasted chan<- wdk.CurrentTxStatus
 	OnTxProven      chan<- wdk.CurrentTxStatus
+	// OnBroadcasterStatus receives raw broadcaster lifecycle updates (e.g. Arcade SSE).
+	OnBroadcasterStatus chan<- wdk.CurrentTxStatus
 
 	// Inbound channels:
 	OnReorg <-chan *chaintracks.ReorgEvent
@@ -128,10 +132,11 @@ func NewDaemon(logger *slog.Logger, storage MonitoredStorage, eventOptions *Daem
 		activeTasks: make(map[defs.MonitorTask]*ActiveTask),
 		storage:     storage,
 		eventChannels: EventChannels{
-			OnTxBroadcasted: eventOptions.onTxBroadcasted,
-			OnTxProven:      eventOptions.onTxProven,
-			OnReorg:         eventOptions.onReorg,
-			OnTip:           eventOptions.onTip,
+			OnTxBroadcasted:     eventOptions.onTxBroadcasted,
+			OnTxProven:          eventOptions.onTxProven,
+			OnBroadcasterStatus: eventOptions.onBroadcasterStatus,
+			OnReorg:             eventOptions.onReorg,
+			OnTip:               eventOptions.onTip,
 		},
 		broadcastEventStreamer: eventOptions.broadcastEventStreamer,
 	}, nil
@@ -244,6 +249,9 @@ func (d *Daemon) acquireEventQueues() {
 	d.releaseEvents = append(d.releaseEvents, release)
 
 	d.txProvenEvents, release = eventqueue.Acquire(eventqueue.StreamTxProven, d.eventChannels.OnTxProven, d.logger)
+	d.releaseEvents = append(d.releaseEvents, release)
+
+	d.broadcasterStatusEvents, release = eventqueue.Acquire(eventqueue.StreamBroadcasterStatus, d.eventChannels.OnBroadcasterStatus, d.logger)
 	d.releaseEvents = append(d.releaseEvents, release)
 }
 
@@ -444,8 +452,9 @@ func (d *Daemon) handleNewTipEvents(ctx context.Context) {
 	}
 }
 
-func (d *Daemon) sendProvenEvents(results []wdk.TxSynchronizedStatus) {
-	if d.txProvenEvents == nil {
+// publishTxStatuses publishes synchronized statuses on the given subscriber queue.
+func (d *Daemon) publishTxStatuses(queue *eventqueue.Queue[wdk.CurrentTxStatus], results []wdk.TxSynchronizedStatus) {
+	if queue == nil {
 		return
 	}
 
@@ -461,6 +470,6 @@ func (d *Daemon) sendProvenEvents(results []wdk.TxSynchronizedStatus) {
 			Labels:      res.Labels,
 		}
 
-		d.txProvenEvents.Publish(msg)
+		queue.Publish(msg)
 	}
 }

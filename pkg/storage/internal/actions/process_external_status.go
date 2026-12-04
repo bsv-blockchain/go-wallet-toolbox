@@ -102,17 +102,14 @@ const externalBroadcastStatusHistoryNote = "externalBroadcastStatus"
 //   - REJECTED / DOUBLE_SPEND_ATTEMPTED is re-verified through confirmDoubleSpends
 //     before any terminal failure, preserving the false-double-spend guarantees.
 //
-// Returns the synchronized statuses for any tx whose stored state changed.
-func (p *process) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent) (txStatuses []wdk.TxSynchronizedStatus, resultErr error) {
+// Returns Known=false for a transaction unknown to this storage. For a known
+// transaction it returns its reference and labels (so every event can be
+// forwarded) plus the synchronized statuses for any stored-state change.
+func (p *process) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent) (result *wdk.ExternalTxStatusUpdateResult, resultErr error) {
 	ctx, span := tracing.StartTracing(ctx, "StorageActions-ProcessExternalTxStatusUpdate")
 	defer func() {
 		tracing.EndTracing(span, resultErr)
 	}()
-
-	logger := p.logger.With(
-		slog.String("txID", ev.TxID),
-		slog.String("externalStatus", ev.Status),
-	)
 
 	statuses, err := p.knownTxRepo.FindKnownTxStatuses(ctx, ev.TxID)
 	if err != nil {
@@ -121,9 +118,39 @@ func (p *process) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.Broa
 
 	current, known := statuses[ev.TxID]
 	if !known {
-		logger.DebugContext(ctx, "Ignoring external status event for a transaction unknown to this storage")
-		return nil, nil
+		p.logger.DebugContext(ctx, "Ignoring external status event for a transaction unknown to this storage",
+			slog.String("txID", ev.TxID),
+			slog.String("externalStatus", ev.Status),
+		)
+		return &wdk.ExternalTxStatusUpdateResult{Known: false}, nil
 	}
+
+	synchronized, err := p.applyExternalStatus(ctx, &ev, current)
+	if err != nil {
+		return nil, err
+	}
+
+	result = &wdk.ExternalTxStatusUpdateResult{Known: true, Synchronized: synchronized}
+	if len(synchronized) > 0 {
+		// The apply branches already looked the reference and labels up.
+		result.Reference, result.Labels = synchronized[0].Reference, synchronized[0].Labels
+		return result, nil
+	}
+
+	result.Reference, result.Labels, err = p.referenceAndLabelsForTxID(ctx, ev.TxID)
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// applyExternalStatus changes the stored state of a known transaction according to the
+// external status and returns the synchronized statuses for any change.
+func (p *process) applyExternalStatus(ctx context.Context, ev *wdk.BroadcastStatusEvent, current wdk.ProvenTxReqStatus) ([]wdk.TxSynchronizedStatus, error) {
+	logger := p.logger.With(
+		slog.String("txID", ev.TxID),
+		slog.String("externalStatus", ev.Status),
+	)
 
 	if isTerminalProvenTxStatus(current) {
 		logger.DebugContext(
@@ -135,11 +162,11 @@ func (p *process) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.Broa
 
 	switch {
 	case ev.Status == externalTxStatusMined || ev.Status == externalTxStatusImmutable:
-		return p.applyExternalMined(ctx, &ev)
+		return p.applyExternalMined(ctx, ev)
 	case isExternalBroadcastedStatus(ev.Status):
-		return p.advanceToBroadcastedFromExternalEvent(ctx, &ev, current, isExternalNetworkEvidenceStatus(ev.Status))
+		return p.advanceToBroadcastedFromExternalEvent(ctx, ev, current, isExternalNetworkEvidenceStatus(ev.Status))
 	case isExternalRejectedStatus(ev.Status):
-		return p.applyExternalRejected(ctx, &ev, current)
+		return p.applyExternalRejected(ctx, ev, current)
 	default:
 		logger.WarnContext(ctx, "Ignoring external status event with an unsupported status")
 		return nil, nil

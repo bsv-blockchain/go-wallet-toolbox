@@ -167,7 +167,7 @@ func TestBroadcastTxs_Claim(t *testing.T) {
 			scripts:      okScripts,
 		})
 
-		result, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release)
+		result, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release, false)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{ids[0], ids[2]}, fx.services.postedTxIDs)
@@ -186,7 +186,7 @@ func TestBroadcastTxs_Claim(t *testing.T) {
 			scripts:      okScripts,
 		})
 
-		result, err := fx.process.broadcastTxs(context.Background(), txIDsOf(a, b), false, fx.release)
+		result, err := fx.process.broadcastTxs(context.Background(), txIDsOf(a, b), false, fx.release, false)
 
 		require.NoError(t, err)
 		require.NotNil(t, result)
@@ -203,7 +203,7 @@ func TestBroadcastTxs_Claim(t *testing.T) {
 		ids := txIDsOf(child, parent)
 		fx := newBroadcastFixture(t, []*transaction.Transaction{parent, child}, broadcastFixtureOpts{scripts: okScripts})
 
-		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release)
+		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release, false)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{ids[1], ids[0]}, fx.services.postedTxIDs)
@@ -220,7 +220,7 @@ func TestBroadcastTxs_ReleaseStaysArmedUntilTheClaim(t *testing.T) {
 			scripts: stubScriptsVerifier{ok: true},
 		})
 
-		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release)
+		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release, false)
 
 		require.ErrorContains(t, err, "failed to build valid BEEF")
 		assert.True(t, fx.release.armed)
@@ -232,7 +232,7 @@ func TestBroadcastTxs_ReleaseStaysArmedUntilTheClaim(t *testing.T) {
 			scripts: stubScriptsVerifier{ok: false},
 		})
 
-		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release)
+		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release, false)
 
 		require.ErrorContains(t, err, "scripts validation failed")
 		assert.True(t, fx.release.armed)
@@ -245,7 +245,7 @@ func TestBroadcastTxs_ReleaseStaysArmedUntilTheClaim(t *testing.T) {
 			scripts:  stubScriptsVerifier{ok: true},
 		})
 
-		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release)
+		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release, false)
 
 		require.ErrorContains(t, err, "failed to claim txs for broadcast")
 		assert.False(t, fx.release.armed)
@@ -260,7 +260,7 @@ func TestBroadcastTxs_Post(t *testing.T) {
 	t.Run("claims, then counts the attempt, then posts", func(t *testing.T) {
 		fx := newBroadcastFixture(t, []*transaction.Transaction{a}, broadcastFixtureOpts{scripts: stubScriptsVerifier{ok: true}})
 
-		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release)
+		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release, false)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"beef", "claim", "bump", "post"}, fx.rec.snapshot())
@@ -272,7 +272,7 @@ func TestBroadcastTxs_Post(t *testing.T) {
 			scripts: stubScriptsVerifier{ok: true},
 		})
 
-		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release)
+		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release, false)
 
 		require.ErrorContains(t, err, "failed to post BEEF")
 		assert.Equal(t, 1, fx.rec.count("bump"))

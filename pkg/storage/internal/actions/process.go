@@ -176,7 +176,7 @@ func (p *process) Process(ctx context.Context, userID int, args *wdk.ProcessActi
 		slog.Bool("isDelayed", args.IsDelayed),
 	)
 
-	result, err = p.broadcastTxs(ctx, txIDs, args.IsDelayed, release)
+	result, err = p.broadcastTxs(ctx, txIDs, args.IsDelayed, release, false)
 	if err != nil {
 		return nil, err
 	}
@@ -434,7 +434,9 @@ func (p *process) newStatuses(args *wdk.ProcessActionArgs) (txStatus wdk.TxStatu
 // it stays armed until the point of no return, so any failure on the way there gives the
 // reserved inputs back. The send_waiting sweep passes a never-armed release, because a
 // failed retry of an already queued transaction must be retried again, not abandoned.
-func (p *process) broadcastTxs(ctx context.Context, txIDs []string, isDelayed bool, release *release) (*wdk.ProcessActionResult, error) {
+// dropSkippedResults is set by callers that publish the results as events (see
+// postedBroadcast.dropSkippedResults).
+func (p *process) broadcastTxs(ctx context.Context, txIDs []string, isDelayed bool, release *release, dropSkippedResults bool) (*wdk.ProcessActionResult, error) {
 	logger := p.logger.With(
 		slog.Int("txIDsCount", len(txIDs)),
 		slog.Bool("isDelayed", isDelayed),
@@ -512,6 +514,7 @@ func (p *process) broadcastTxs(ctx context.Context, txIDs []string, isDelayed bo
 		txLabelsLookup:     lookups.txLabels,
 		sendWithResults:    sendWithResults,
 		notDelayedResults:  make([]wdk.ReviewActionResult, 0, len(toPostTxIDs)),
+		dropSkippedResults: dropSkippedResults,
 	})
 }
 
@@ -524,6 +527,10 @@ type postedBroadcast struct {
 	txLabelsLookup     map[string][]string
 	sendWithResults    []wdk.SendWithResult
 	notDelayedResults  []wdk.ReviewActionResult
+	// dropSkippedResults leaves out the results whose status write was skipped because
+	// another path already moved the tx past the broadcast stage. Set when the results are
+	// published as events (send_waiting); a processAction caller still gets every result.
+	dropSkippedResults bool
 }
 
 // retainClaimed keeps the txIDs that the claim accepted, in the order they were asked for.
@@ -617,9 +624,13 @@ func (p *process) collectPostedBroadcastResults(ctx context.Context, logger *slo
 	)
 
 	for _, broadcastedTxID := range posted.readyToSendTxIDs {
-		sendWithResult, reviewActionResult, err := p.resultForPostedTx(ctx, logger, broadcastedTxID, posted)
+		sendWithResult, reviewActionResult, applied, err := p.resultForPostedTx(ctx, logger, broadcastedTxID, posted)
 		if err != nil {
 			return nil, err
+		}
+		if !applied && posted.dropSkippedResults {
+			// Another path already moved the tx past the broadcast stage and reported it.
+			continue
 		}
 
 		logger.DebugContext(
@@ -637,7 +648,7 @@ func (p *process) collectPostedBroadcastResults(ctx context.Context, logger *slo
 	}, nil
 }
 
-func (p *process) resultForPostedTx(ctx context.Context, logger *slog.Logger, broadcastedTxID string, posted postedBroadcast) (wdk.SendWithResult, wdk.ReviewActionResult, error) {
+func (p *process) resultForPostedTx(ctx context.Context, logger *slog.Logger, broadcastedTxID string, posted postedBroadcast) (wdk.SendWithResult, wdk.ReviewActionResult, bool, error) {
 	aggBroadcastResult, ok := posted.aggregated[broadcastedTxID]
 	if !ok {
 		logger.DebugContext(
@@ -645,7 +656,7 @@ func (p *process) resultForPostedTx(ctx context.Context, logger *slog.Logger, br
 			slog.String("txID", broadcastedTxID),
 		)
 		sendWithResult, reviewActionResult := p.failedResultForTxID(broadcastedTxID)
-		return sendWithResult, reviewActionResult, nil
+		return sendWithResult, reviewActionResult, true, nil
 	}
 
 	logger.DebugContext(
@@ -653,7 +664,7 @@ func (p *process) resultForPostedTx(ctx context.Context, logger *slog.Logger, br
 		slog.String("txID", broadcastedTxID),
 		slog.String("aggregatedStatus", string(aggBroadcastResult.Status)),
 	)
-	sendWithResult, reviewActionResult, err := p.updateSingleTx(
+	sendWithResult, reviewActionResult, applied, err := p.updateSingleTx(
 		ctx,
 		broadcastedTxID,
 		aggBroadcastResult,
@@ -664,13 +675,13 @@ func (p *process) resultForPostedTx(ctx context.Context, logger *slog.Logger, br
 		posted.txLabelsLookup[broadcastedTxID],
 	)
 	if err != nil {
-		return sendWithResult, reviewActionResult, fmt.Errorf(
+		return sendWithResult, reviewActionResult, false, fmt.Errorf(
 			"cannot update single tx after broadcast: %w",
 			pkgerrors.NewProcessActionError(posted.sendWithResults, posted.notDelayedResults).
 				Wrap(pkgerrors.NewTransactionErrorFromTxIDHex(broadcastedTxID)),
 		)
 	}
-	return sendWithResult, reviewActionResult, nil
+	return sendWithResult, reviewActionResult, applied, nil
 }
 
 func (p *process) setBatchForTxs(ctx context.Context, txIDs []string) error {
@@ -735,12 +746,46 @@ func (p *process) processDelayedTransactions(ctx context.Context, txIDs []string
 		})
 	}
 
+	// Published before Add so "waiting" always precedes the broadcast outcome on the
+	// same ordered stream.
+	p.publishQueuedForBroadcast(ctx, txIDs)
+
 	added := p.backgroundBroadcaster.Add(beef, txIDs)
 	if !added {
 		p.recordBroadcasterOverflow(ctx, len(txIDs))
 	}
 
 	return sendWithResults, nil
+}
+
+// publishQueuedForBroadcast reports the transactions as waiting for broadcast. They are
+// already queued, so a failed lookup only skips the event and never fails the action.
+func (p *process) publishQueuedForBroadcast(ctx context.Context, txIDs []string) {
+	if !p.backgroundBroadcaster.HasSubscriber() {
+		return
+	}
+
+	references, err := p.txRepo.FindReferencesByTxIDs(ctx, txIDs)
+	if err != nil {
+		p.logger.WarnContext(ctx, "Failed to find references for queued txs, skipping waiting events", logging.Error(err))
+		return
+	}
+	labels, err := p.txRepo.GetLabelsForTxIDs(ctx, txIDs)
+	if err != nil {
+		p.logger.WarnContext(ctx, "Failed to find labels for queued txs, skipping waiting events", logging.Error(err))
+		return
+	}
+
+	statuses := make([]wdk.CurrentTxStatus, 0, len(txIDs))
+	for _, txID := range txIDs {
+		statuses = append(statuses, wdk.CurrentTxStatus{
+			TxID:      txID,
+			Status:    wdk.TxUpdateStatusWaiting,
+			Reference: references[txID],
+			Labels:    labels[txID],
+		})
+	}
+	p.backgroundBroadcaster.PublishTxStatuses(statuses)
 }
 
 // broadcasterOverflowLogInterval bounds how often the queue-full warning is
@@ -839,6 +884,10 @@ var broadcastResultSkipStatuses = append(
 // cron, which picks a transaction up while its POST is still in flight. KnownTx is also the
 // storage-wide authority on how far a transaction has got, so it carries the guard that makes a
 // late or raced result a no-op.
+//
+// applied is false when that guard skipped the write: another path (e.g. an Arcade SSE event)
+// already moved the transaction past the broadcast stage and reported it, so the caller must
+// not publish this result.
 func (p *process) updateSingleTx(
 	ctx context.Context,
 	txID string,
@@ -851,6 +900,7 @@ func (p *process) updateSingleTx(
 ) (
 	sendWithResult wdk.SendWithResult,
 	reviewActionResult wdk.ReviewActionResult,
+	applied bool,
 	err error,
 ) {
 	var (
@@ -861,13 +911,14 @@ func (p *process) updateSingleTx(
 
 	newReqStatus, newTxStatus, spendable, reviewActionResult, sendWithResult, err = p.singleTxBroadcastResult(aggBroadcastResult, txID, serviceErrors, reference, labels)
 	if err != nil {
-		return sendWithResult, reviewActionResult, err
+		return sendWithResult, reviewActionResult, false, err
 	}
 
 	notes := p.notesForPostBEEF(newReqStatus, aggBroadcastResult, serviceErrors, beef, txIDs)
 
 	err = p.uow.Do(ctx, func(txCtx context.Context, repos Providers) error {
 		var uowErr error
+		applied = false
 		uowErr = repos.KnownTxRepo().UpdateKnownTxStatus(txCtx, txID, newReqStatus, broadcastResultSkipStatuses, notes)
 		if uowErr != nil {
 			if errors.Is(uowErr, repo.ErrStatusUpdateSkipped) {
@@ -877,6 +928,7 @@ func (p *process) updateSingleTx(
 			}
 			return fmt.Errorf("failed to update known tx status after broadcast: %w", uowErr)
 		}
+		applied = true
 
 		// A tx the network lost or rejected once (requeued for rebroadcast) is not
 		// promoted to 'unproven' by an accepted (re)broadcast: acceptance is not network
@@ -938,7 +990,7 @@ func (p *process) updateSingleTx(
 		return nil
 	})
 
-	return sendWithResult, reviewActionResult, err
+	return sendWithResult, reviewActionResult, applied && err == nil, err
 }
 
 func (p *process) failedResultForTxID(txID string) (wdk.SendWithResult, wdk.ReviewActionResult) {
@@ -1126,8 +1178,11 @@ func (p *process) BackgroundBroadcast(ctx context.Context, beef *transaction.Bee
 			return nil, fmt.Errorf("no broadcast result found for txID %s", broadcastedTxID)
 		}
 
-		var reviewActionResult wdk.ReviewActionResult
-		_, reviewActionResult, err = p.updateSingleTx(
+		var (
+			reviewActionResult wdk.ReviewActionResult
+			applied            bool
+		)
+		_, reviewActionResult, applied, err = p.updateSingleTx(
 			ctx,
 			broadcastedTxID,
 			aggBroadcastResult,
@@ -1142,6 +1197,10 @@ func (p *process) BackgroundBroadcast(ctx context.Context, beef *transaction.Bee
 		}
 
 		p.logger.DebugContext(ctx, "Background broadcast result", "txID", broadcastedTxID, "status", reviewActionResult.Status)
+		if !applied {
+			// Another path already moved the tx past the broadcast stage and reported it.
+			continue
+		}
 		bResults = append(bResults, reviewActionResult)
 	}
 

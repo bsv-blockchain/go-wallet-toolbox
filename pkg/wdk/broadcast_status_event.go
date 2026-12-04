@@ -20,3 +20,46 @@ type BroadcastStatusEvent struct {
 	ExtraInfo    string
 	CompetingTxs []string
 }
+
+// StandardizedStatus maps the broadcaster lifecycle status to a StandardizedTxStatus.
+// An unrecognized status maps to TxUpdateStatusUnknown.
+func (e BroadcastStatusEvent) StandardizedStatus() StandardizedTxStatus {
+	switch e.Status {
+	case "RECEIVED":
+		return TxUpdateStatusReceived
+	case "SENT_TO_NETWORK":
+		return TxUpdateStatusSentToNetwork
+	case "ACCEPTED_BY_NETWORK":
+		return TxUpdateStatusAcceptedByNetwork
+	case "SEEN_ON_NETWORK":
+		return TxUpdateStatusSeenOnNetwork
+	case "SEEN_MULTIPLE_NODES", "SEEN_ON_MULTIPLE_NODES":
+		return TxUpdateStatusSeenMultipleNodes
+	case "STUMP_PROCESSING":
+		return TxUpdateStatusStumpProcessing
+	case "MINED":
+		return TxUpdateStatusMined
+	case "IMMUTABLE":
+		return TxUpdateStatusImmutable
+	case "REJECTED":
+		return TxUpdateStatusInvalidTx
+	case "DOUBLE_SPEND_ATTEMPTED":
+		return TxUpdateStatusDoubleSpend
+	case "PENDING_RETRY":
+		return TxUpdateStatusPendingRetry
+	default:
+		return TxUpdateStatusUnknown
+	}
+}
+
+// ExternalTxStatusUpdateResult is the outcome of applying a broadcaster-pushed
+// lifecycle update to storage.
+type ExternalTxStatusUpdateResult struct {
+	// Known reports whether the transaction exists in this storage. Events for
+	// unknown transactions are ignored and must not be forwarded.
+	Known     bool
+	Reference string
+	Labels    []string
+	// Synchronized holds the statuses of transactions whose stored state changed.
+	Synchronized []TxSynchronizedStatus
+}

@@ -1464,8 +1464,9 @@ func (p *Provider) ProcessNewTip(ctx context.Context, height uint32, hash string
 
 // ProcessExternalTxStatusUpdate applies a broadcaster-pushed lifecycle update
 // (e.g. from the Arcade SSE stream) rather than one discovered by polling.
-// Returns the synchronized statuses for any tx whose stored state changed.
-func (p *Provider) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent) ([]wdk.TxSynchronizedStatus, error) {
+// Returns whether the tx is known to this storage, its reference and labels, and the
+// synchronized statuses for any tx whose stored state changed.
+func (p *Provider) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent) (*wdk.ExternalTxStatusUpdateResult, error) {
 	var err error
 
 	ctx, span := tracing.StartTracing(
