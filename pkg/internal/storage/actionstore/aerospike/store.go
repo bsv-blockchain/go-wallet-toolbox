@@ -87,10 +87,8 @@ func (s *Store) transact(ctx context.Context, fn func(*as.WritePolicy) (*as.Key,
 		return errors.Join(contention(err), abortErr)
 	}
 	return resolveCommit(tx, s.client.Commit, func(attempt int64) bool {
-		// A write-free attempt has nothing to prove: an idempotent replay
-		// whose action is already durable.
 		if marker == nil {
-			return true
+			return false
 		}
 		p := as.NewPolicy()
 		p.ReadModeSC = as.ReadModeSCLinearize

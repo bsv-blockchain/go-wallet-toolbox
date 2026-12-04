@@ -319,8 +319,8 @@ func TestDelayedRetrySchedulesSendingTransaction(t *testing.T) {
 	}
 }
 
-// A delayed sendWith used to answer sending for everything it queued. A reorged
-// transaction is waiting for a new proof, so it must not be reported as failed.
+// A reorged transaction is waiting for a new proof, so a delayed sendWith must
+// not report it as failed.
 func TestDelayedSendWithResultStatus(t *testing.T) {
 	for _, tc := range []struct {
 		status wdk.ProvenTxReqStatus
