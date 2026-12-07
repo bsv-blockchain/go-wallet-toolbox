@@ -130,7 +130,8 @@ stateDiagram-v2
     releasing --> released : AbortAction succeeds
     releasing --> leftAsIs : AbortAction fails (logged)
     leftAsIs --> released : unsigned action, fail_abandoned after 5 min
-    leftAsIs --> broadcast : unsent action, send_waiting posts it
+    leftAsIs --> released : unprocessed action (immediate), fail_abandoned after 5 min
+    leftAsIs --> broadcast : unsent action (delayed), send_waiting posts it
     disarmed --> broadcast : storage queues or posts the tx
     released --> [*]
     broadcast --> [*]
@@ -158,16 +159,32 @@ released by neither. The action then stays `unsigned` and `fail_abandoned` abort
   10 s timeout. The caller's context is often already cancelled, which can be the very
   reason the call failed.
 - **Best effort.** A failed abort is logged and never returned, so the caller still sees the
-  original error. The action is then left as it is. An `unsigned` action is aborted by
-  `fail_abandoned` after 5 minutes. A delayed action already past `SpendTransaction` is
-  KnownTx `unsent`, which `fail_abandoned` does not select, so `send_waiting` broadcasts it.
+  original error. The action is then left as it is, and what happens next depends on how far
+  it got:
+  - Before `SpendTransaction`, the action is still `unsigned`, and `fail_abandoned` aborts it
+    after 5 minutes.
+  - Delayed `ProcessAction`, after `SpendTransaction`: the action is KnownTx `unsent`.
+    `fail_abandoned` does not select it, so `send_waiting` broadcasts it.
+  - Immediate `ProcessAction`, after `SpendTransaction`: the action is transaction
+    `unprocessed` with KnownTx `unprocessed`. `send_waiting` selects only `unsent` and
+    `sending`, so it never posts the action; `fail_abandoned` aborts it after 5 minutes and
+    restores its inputs.
 - **Abort refuses posted transactions.** `AbortAction` rejects any action with broadcast
   evidence (`was_broadcast` or a recorded attempt), so a release can never free inputs of
   a transaction that may already be on the network.
 - **Crashes are not errors.** If the process dies, no `defer` runs and nothing is released.
-  An action that died before `SpendTransaction` is still `unsigned` (or `unprocessed`) and
-  is aborted by `fail_abandoned`. One that died after it is `unsent` and is broadcast by
-  `send_waiting`.
+  The monitor sweeps decide the outcome from the statuses the action was left in:
+  - An action that died before `SpendTransaction` is still `unsigned` and is aborted by
+    `fail_abandoned`.
+  - Delayed `ProcessAction`: one that died after `SpendTransaction` is KnownTx `unsent`, and
+    `send_waiting` broadcasts it.
+  - Immediate `ProcessAction`: one that died after `SpendTransaction` but before
+    `ClaimKnownTxsForBroadcast` is transaction and KnownTx `unprocessed`, and
+    `fail_abandoned` aborts it and restores its inputs; nothing broadcasts it. Once the
+    claim has committed, the KnownTx is `sending` with `was_broadcast` set, so
+    `send_waiting` retries the post and abort is refused.
+  - `noSend` `ProcessAction`: one that died after `SpendTransaction` is `nosend`, which
+    neither sweep selects; it waits for the caller to send it with `sendWith` or abort it.
 - **A nil release is permanently disarmed.** Callers that own no action of their own, such
   as the `send_waiting` sweep, pass `nil`: a failed retry of a queued transaction must be
   retried again, not abandoned.
