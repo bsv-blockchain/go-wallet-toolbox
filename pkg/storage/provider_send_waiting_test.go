@@ -386,7 +386,7 @@ func TestSendWaitingTransactions_ResultSkippedAfterStreamAdvancedTx(t *testing.T
 	streamResult, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: "SEEN_ON_NETWORK",
-	})
+	}, true)
 	require.NoError(t, err)
 	given.Provider().ARC().ReleaseBroadcasting()
 	sent := <-done

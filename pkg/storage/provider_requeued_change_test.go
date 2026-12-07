@@ -47,7 +47,7 @@ func TestRequeuedTxChangeStaysSendingAcrossAcceptedRebroadcast(t *testing.T) {
 	_, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: rejectedStatus,
-	})
+	}, true)
 	require.NoError(t, err)
 
 	// then: the tx and its change are 'sending':
@@ -80,7 +80,7 @@ func TestRequeuedTxChangeStaysSendingAcrossAcceptedRebroadcast(t *testing.T) {
 	_, err = activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: "SEEN_ON_NETWORK",
-	})
+	}, true)
 	require.NoError(t, err)
 
 	// then: the tx and its change are 'unproven' again and fund non-delayed creates:
@@ -112,14 +112,14 @@ func TestRequeuedTxChangeStaysSendingOnLateReceivedEvent(t *testing.T) {
 			_, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 				TxID:   txID,
 				Status: rejectedStatus,
-			})
+			}, true)
 			require.NoError(t, err)
 
 			// when:
 			_, err = activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 				TxID:   txID,
 				Status: status,
-			})
+			}, true)
 
 			// then: in flight again, still 'sending':
 			require.NoError(t, err)
@@ -180,7 +180,7 @@ func givenRequeuedPaymentBackInFlight(t *testing.T, given testabilities.StorageF
 	_, err = activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: rejectedStatus,
-	})
+	}, true)
 	require.NoError(t, err)
 
 	_, err = activeStorage.SendWaitingTransactions(t.Context(), -time.Minute)
@@ -243,7 +243,7 @@ func TestInternalizeOfRequeuedTxInFlightStaysSendingUntilEvidence(t *testing.T) 
 	_, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: "SEEN_ON_NETWORK",
-	})
+	}, true)
 	require.NoError(t, err)
 
 	// then: both users' copies are 'unproven' and Bob can fund from his:
@@ -269,7 +269,7 @@ func TestInternalizeOfRequeuedTxAfterNetworkEvidenceIsUnproven(t *testing.T) {
 	_, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: "SEEN_ON_NETWORK",
-	})
+	}, true)
 	require.NoError(t, err)
 	thenDBState := testabilities.ThenDBState(t, activeStorage)
 	thenDBState.HasUserTransactionByTxID(testusers.Alice, txID).WithStatus(wdk.TxStatusUnproven)

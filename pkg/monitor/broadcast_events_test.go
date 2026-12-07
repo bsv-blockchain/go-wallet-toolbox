@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -71,11 +73,11 @@ type fakeErrorStorage struct {
 	errOnTxID string
 }
 
-func (f *fakeErrorStorage) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent) (*wdk.ExternalTxStatusUpdateResult, error) {
+func (f *fakeErrorStorage) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent, resolveUnchanged bool) (*wdk.ExternalTxStatusUpdateResult, error) {
 	if ev.TxID == f.errOnTxID {
 		return nil, errors.New("injected storage error")
 	}
-	return f.MockStorage.ProcessExternalTxStatusUpdate(ctx, ev)
+	return f.MockStorage.ProcessExternalTxStatusUpdate(ctx, ev, resolveUnchanged)
 }
 
 // newTestDaemon builds a Daemon wired to the supplied storage and streamer.
@@ -370,7 +372,7 @@ type provenMockStorage struct {
 	provenResult wdk.TxSynchronizedStatus
 }
 
-func (p *provenMockStorage) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent) (*wdk.ExternalTxStatusUpdateResult, error) {
+func (p *provenMockStorage) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent, _ bool) (*wdk.ExternalTxStatusUpdateResult, error) {
 	p.ProcessExternalTxStatusUpdateCalled.Add(1)
 	if ev.TxID == p.provenTxID {
 		return &wdk.ExternalTxStatusUpdateResult{Known: true, Synchronized: []wdk.TxSynchronizedStatus{p.provenResult}}, nil
@@ -454,4 +456,171 @@ func TestBroadcastEvents_SharedChannelForAllOptions(t *testing.T) {
 	assert.Equal(t, []string{"other-tx"}, rejected.Error.CompetingTxs)
 	require.Contains(t, rejected.Error.Errors, defs.ArcadeServiceName)
 	assert.EqualError(t, rejected.Error.Errors[defs.ArcadeServiceName], "bad script")
+}
+
+// Events of one tx that land in the same batch are published in stream order, even when
+// the apply of an earlier event is slower than the later ones.
+func TestBroadcastEvents_SameTxEventsPublishedInStreamOrder(t *testing.T) {
+	t.Parallel()
+
+	logger := logging.NewTestLogger(t)
+	ch := make(chan wdk.CurrentTxStatus, 10)
+
+	storage := &testabilities.MockStorage{
+		ExternalTxStatusResult: func(ev wdk.BroadcastStatusEvent) *wdk.ExternalTxStatusUpdateResult {
+			result := &wdk.ExternalTxStatusUpdateResult{Known: true}
+			switch ev.Status {
+			case "RECEIVED":
+				// Stands in for the write that moves the tx from sending to unmined.
+				time.Sleep(50 * time.Millisecond)
+				result.Synchronized = []wdk.TxSynchronizedStatus{{TxID: ev.TxID, Status: wdk.ProvenTxStatusUnmined}}
+			case "MINED":
+				result.Synchronized = []wdk.TxSynchronizedStatus{{TxID: ev.TxID, Status: wdk.ProvenTxStatusCompleted}}
+			}
+			return result
+		},
+	}
+
+	streamer := newFakeStreamer([]wdk.BroadcastStatusEvent{
+		{EventID: "e1", TxID: "tx", Status: "RECEIVED"},
+		{EventID: "e2", TxID: "tx", Status: "SEEN_ON_NETWORK"},
+		{EventID: "e3", TxID: "tx", Status: "SEEN_MULTIPLE_NODES"},
+		{EventID: "e4", TxID: "tx", Status: "MINED"},
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	daemon, err := monitor.NewDaemon(logger, storage, monitor.DefaultDaemonEventOptions(
+		monitor.WithBroadcastEventStream(streamer),
+		monitor.WithBroadcastedTxChannel(ch),
+		monitor.WithProvenTxChannel(ch),
+		monitor.WithBroadcasterStatusChannel(ch),
+	))
+	require.NoError(t, err)
+	require.NoError(t, daemon.Start(ctx, nil))
+
+	var statuses []wdk.StandardizedTxStatus
+	require.Eventually(t, func() bool {
+		select {
+		case msg := <-ch:
+			statuses = append(statuses, msg.Status)
+		default:
+		}
+		return len(statuses) == 6
+	}, 5*time.Second, time.Millisecond)
+
+	cancel()
+	require.NoError(t, daemon.Stop(context.Background()))
+
+	assert.Equal(t, []wdk.StandardizedTxStatus{
+		wdk.TxUpdateStatusReceived,
+		wdk.TxUpdateStatusBroadcasted,
+		wdk.TxUpdateStatusSeenOnNetwork,
+		wdk.TxUpdateStatusSeenMultipleNodes,
+		wdk.TxUpdateStatusMined,
+		wdk.TxUpdateStatusMined,
+	}, statuses)
+}
+
+// Without a broadcaster status subscriber the storage is not asked to look up the
+// reference and labels of events that change nothing.
+func TestBroadcastEvents_UnchangedEventsResolvedOnlyWithSubscriber(t *testing.T) {
+	t.Parallel()
+
+	events := []wdk.BroadcastStatusEvent{
+		{EventID: "e1", TxID: "tx-1", Status: "SEEN_ON_NETWORK"},
+		{EventID: "e2", TxID: "tx-2", Status: "SEEN_ON_NETWORK"},
+	}
+	known := func(wdk.BroadcastStatusEvent) *wdk.ExternalTxStatusUpdateResult {
+		return &wdk.ExternalTxStatusUpdateResult{Known: true}
+	}
+
+	run := func(t *testing.T, opts ...monitor.DaemonEventOption) *testabilities.MockStorage {
+		storage := &testabilities.MockStorage{ExternalTxStatusResult: known}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		opts = append(opts, monitor.WithBroadcastEventStream(newFakeStreamer(events)))
+		daemon, err := monitor.NewDaemon(logging.NewTestLogger(t), storage, monitor.DefaultDaemonEventOptions(opts...))
+		require.NoError(t, err)
+		require.NoError(t, daemon.Start(ctx, nil))
+
+		require.Eventually(t, func() bool {
+			return storage.ProcessExternalTxStatusUpdateCalled.Load() == int64(len(events))
+		}, 5*time.Second, time.Millisecond)
+
+		cancel()
+		require.NoError(t, daemon.Stop(context.Background()))
+		return storage
+	}
+
+	t.Run("no subscriber", func(t *testing.T) {
+		storage := run(t, monitor.WithProvenTxChannel(make(chan wdk.CurrentTxStatus, 10)))
+		assert.Zero(t, storage.ResolveUnchangedCalled.Load())
+	})
+
+	t.Run("subscriber", func(t *testing.T) {
+		storage := run(t, monitor.WithBroadcasterStatusChannel(make(chan wdk.CurrentTxStatus, 10)))
+		assert.Equal(t, int64(len(events)), storage.ResolveUnchangedCalled.Load())
+	})
+}
+
+// A valid merkle path on a stream event is forwarded with its computed root; an invalid
+// one is dropped and the status is still published.
+func TestBroadcastEvents_BroadcasterStatusMerklePath(t *testing.T) {
+	t.Parallel()
+
+	const validTxID = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+	txHash, err := chainhash.NewHashFromHex(validTxID)
+	require.NoError(t, err)
+	path, err := transaction.NewMerklePathFromCoinbaseTxid(txHash, 100)
+	require.NoError(t, err)
+
+	logger := logging.NewTestLogger(t)
+	rawCh := make(chan wdk.CurrentTxStatus, 10)
+	storage := &testabilities.MockStorage{
+		ExternalTxStatusResult: func(wdk.BroadcastStatusEvent) *wdk.ExternalTxStatusUpdateResult {
+			return &wdk.ExternalTxStatusUpdateResult{Known: true}
+		},
+	}
+	streamer := newFakeStreamer([]wdk.BroadcastStatusEvent{
+		{EventID: "e1", TxID: validTxID, Status: "MINED", BlockHeight: 100, MerklePath: path.Hex()},
+		{EventID: "e2", TxID: "invalid-path-tx", Status: "MINED", BlockHeight: 100, MerklePath: "zz"},
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	daemon, err := monitor.NewDaemon(logger, storage, monitor.DefaultDaemonEventOptions(
+		monitor.WithBroadcastEventStream(streamer),
+		monitor.WithBroadcasterStatusChannel(rawCh),
+	))
+	require.NoError(t, err)
+	require.NoError(t, daemon.Start(ctx, nil))
+
+	raw := map[string]wdk.CurrentTxStatus{}
+	require.Eventually(t, func() bool {
+		select {
+		case msg := <-rawCh:
+			raw[msg.TxID] = msg
+		default:
+		}
+		return len(raw) == 2
+	}, 5*time.Second, time.Millisecond)
+
+	cancel()
+	require.NoError(t, daemon.Stop(context.Background()))
+
+	valid := raw[validTxID]
+	assert.Equal(t, wdk.TxUpdateStatusMined, valid.Status)
+	require.NotNil(t, valid.MerklePath)
+	assert.Equal(t, uint32(100), valid.MerklePath.BlockHeight)
+	// A single-leaf path: the root is the txid itself.
+	assert.Equal(t, validTxID, valid.MerkleRoot)
+
+	invalid := raw["invalid-path-tx"]
+	assert.Equal(t, wdk.TxUpdateStatusMined, invalid.Status)
+	assert.Nil(t, invalid.MerklePath)
+	assert.Empty(t, invalid.MerkleRoot)
 }

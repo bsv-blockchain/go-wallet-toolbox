@@ -23,7 +23,7 @@ type eventProvingStorage struct {
 	provenPerEvent int
 }
 
-func (s *eventProvingStorage) ProcessExternalTxStatusUpdate(_ context.Context, ev wdk.BroadcastStatusEvent) (*wdk.ExternalTxStatusUpdateResult, error) {
+func (s *eventProvingStorage) ProcessExternalTxStatusUpdate(_ context.Context, ev wdk.BroadcastStatusEvent, _ bool) (*wdk.ExternalTxStatusUpdateResult, error) {
 	results := make([]wdk.TxSynchronizedStatus, 0, s.provenPerEvent)
 	for i := range s.provenPerEvent {
 		results = append(results, wdk.TxSynchronizedStatus{

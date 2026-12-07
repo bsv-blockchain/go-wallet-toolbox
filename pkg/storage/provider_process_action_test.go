@@ -1010,7 +1010,7 @@ func TestProcessAction_DelayedBroadcastResultSkippedAfterStreamAdvancedTx(t *tes
 	streamResult, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: "SEEN_ON_NETWORK",
-	})
+	}, true)
 	require.NoError(t, err)
 
 	// and: the POST returns.
@@ -1021,8 +1021,12 @@ func TestProcessAction_DelayedBroadcastResultSkippedAfterStreamAdvancedTx(t *tes
 	assert.Equal(t, wdk.TxUpdateStatusBroadcasted, streamResult.Synchronized[0].Status.ToStandardizedStatus())
 
 	// and: the broadcast path publishes only "waiting", not the late POST result.
-	waiting := <-broadcastedCh
-	assert.Equal(t, wdk.TxUpdateStatusWaiting, waiting.Status)
+	select {
+	case waiting := <-broadcastedCh:
+		assert.Equal(t, wdk.TxUpdateStatusWaiting, waiting.Status)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "no waiting event on the broadcasted channel")
+	}
 
 	require.Eventually(t, func() bool {
 		var row models.KnownTx

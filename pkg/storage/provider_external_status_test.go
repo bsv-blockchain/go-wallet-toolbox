@@ -60,7 +60,7 @@ func TestExternalStatusMinedWithMerklePathInEvent(t *testing.T) {
 		BlockHash:   externalEventBlockHash,
 		BlockHeight: externalEventBlockHeight,
 		MerklePath:  merklePath.Hex(),
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
@@ -108,7 +108,7 @@ func TestExternalStatusMinedWithInvalidMerkleRootIsRejected(t *testing.T) {
 		BlockHash:   externalEventBlockHash,
 		BlockHeight: externalEventBlockHeight,
 		MerklePath:  merklePath.Hex(),
-	})
+	}, true)
 
 	// then:
 	require.Error(t, err)
@@ -142,7 +142,7 @@ func TestExternalStatusMinedWithoutPathFallsBackToServices(t *testing.T) {
 	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: minedStatus,
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
@@ -185,7 +185,7 @@ func TestExternalStatusSeenAdvancesSendingToUnmined(t *testing.T) {
 		EventID: "2000",
 		TxID:    txID,
 		Status:  "SEEN_ON_NETWORK",
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
@@ -242,7 +242,7 @@ func TestExternalStatusArcadeBroadcastedStatusesAdvanceSendingToUnmined(t *testi
 				EventID: "alias-" + status,
 				TxID:    txID,
 				Status:  status,
-			})
+			}, true)
 			require.NoError(t, err)
 			require.Len(t, result.Synchronized, 1)
 			require.Equal(t, wdk.ProvenTxStatusUnmined, result.Synchronized[0].Status)
@@ -277,7 +277,7 @@ func TestExternalStatusMinedSSEFrameWithBUMPCompletesTx(t *testing.T) {
 		BlockHash:   externalEventBlockHash,
 		BlockHeight: externalEventBlockHeight,
 		MerklePath:  merklePath.Hex(),
-	})
+	}, true)
 	require.NoError(t, err)
 	require.Len(t, result.Synchronized, 1)
 	require.Equal(t, wdk.ProvenTxStatusCompleted, result.Synchronized[0].Status)
@@ -317,7 +317,7 @@ func TestExternalStatusReceivedAdvancesSendingToUnmined(t *testing.T) {
 		EventID: "2100",
 		TxID:    txID,
 		Status:  "RECEIVED",
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
@@ -347,7 +347,7 @@ func TestExternalStatusUnsupportedStatusIsNoOp(t *testing.T) {
 	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: "DOUBLE_SPEND_ATTEMPTED_MAYBE",
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
@@ -381,7 +381,7 @@ func TestExternalStatusMinedWithoutPathAndNoProofIsLeftToPolling(t *testing.T) {
 	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: minedStatus,
-	})
+	}, true)
 
 	// then: no error and no result - nothing was applied:
 	require.NoError(t, err)
@@ -420,7 +420,7 @@ func TestExternalStatusMinedWithPathButNoBlockHashFallsBackToServices(t *testing
 		Status:      minedStatus,
 		BlockHeight: externalEventBlockHeight,
 		MerklePath:  merklePath.Hex(),
-	})
+	}, true)
 
 	// then: the tx is completed from the services' proof, never with an empty block hash:
 	require.NoError(t, err)
@@ -453,7 +453,7 @@ func TestExternalStatusSeenAlreadyBroadcastIsNoOp(t *testing.T) {
 	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: "SEEN_ON_MULTIPLE_NODES",
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
@@ -467,6 +467,19 @@ func TestExternalStatusSeenAlreadyBroadcastIsNoOp(t *testing.T) {
 	testabilities.ThenDBState(t, activeStorage).
 		HasKnownTX(txID).
 		WithStatus(wdk.ProvenTxStatusUnmined)
+
+	// when: nobody forwards unchanged events:
+	result, err = activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+		TxID:   txID,
+		Status: "SEEN_ON_MULTIPLE_NODES",
+	}, false)
+
+	// then: the tx is known, but the reference and labels are not looked up:
+	require.NoError(t, err)
+	require.True(t, result.Known)
+	require.Empty(t, result.Synchronized)
+	require.Empty(t, result.Reference)
+	require.Empty(t, result.Labels)
 }
 
 // A REJECTED event for a transaction the network already knows is a false positive
@@ -492,7 +505,7 @@ func TestExternalStatusRejectedButTxKnownToNetworkIsNotFailed(t *testing.T) {
 		Status:       rejectedStatus,
 		ExtraInfo:    "double spend attempted",
 		CompetingTxs: []string{"27a53423aa3e5d5c46bf30be53a9998dd247daf758847f244f82d430be71de6e"},
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
@@ -526,7 +539,7 @@ func TestExternalStatusRejectedWithCompetingTxsConfirmedIsFailed(t *testing.T) {
 		Status:       rejectedStatus,
 		ExtraInfo:    "double spend attempted",
 		CompetingTxs: []string{"27a53423aa3e5d5c46bf30be53a9998dd247daf758847f244f82d430be71de6e"},
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
@@ -569,7 +582,7 @@ func TestExternalStatusRejectedWithoutEvidenceIsRequeuedForRebroadcast(t *testin
 	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: rejectedStatus,
-	})
+	}, true)
 
 	// then: the tx is NOT failed, and is queued where send_waiting will actually retry it:
 	require.NoError(t, err)
@@ -607,14 +620,14 @@ func TestExternalStatusRejectedWhileAlreadyQueuedIsNoOp(t *testing.T) {
 	_, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: rejectedStatus,
-	})
+	}, true)
 	require.NoError(t, err)
 
 	// when: a second REJECTED event arrives while the tx sits in the queue:
 	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: rejectedStatus,
-	})
+	}, true)
 
 	// then: nothing changes (no double budget burn):
 	require.NoError(t, err)
@@ -650,7 +663,7 @@ func TestExternalStatusRejectedExhaustsRebroadcastBudget(t *testing.T) {
 	_, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: rejectedStatus,
-	})
+	}, true)
 	require.NoError(t, err)
 	testabilities.ThenDBState(t, activeStorage).
 		HasKnownTX(txID).
@@ -667,7 +680,7 @@ func TestExternalStatusRejectedExhaustsRebroadcastBudget(t *testing.T) {
 	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: rejectedStatus,
-	})
+	}, true)
 
 	// then: the tx fails terminally instead of looping:
 	require.NoError(t, err)
@@ -700,7 +713,7 @@ func TestExternalStatusUnknownTxIDIsNoOp(t *testing.T) {
 	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   "27a53423aa3e5d5c46bf30be53a9998dd247daf758847f244f82d430be71de6e",
 		Status: minedStatus,
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
@@ -732,7 +745,7 @@ func TestExternalStatusTerminalStatusIsNoOp(t *testing.T) {
 		BlockHash:   externalEventBlockHash,
 		BlockHeight: externalEventBlockHeight,
 		MerklePath:  merklePath.Hex(),
-	})
+	}, true)
 	require.NoError(t, err)
 
 	// when: a late REJECTED event arrives for the completed tx:
@@ -740,7 +753,7 @@ func TestExternalStatusTerminalStatusIsNoOp(t *testing.T) {
 		TxID:         txID,
 		Status:       rejectedStatus,
 		CompetingTxs: []string{"27a53423aa3e5d5c46bf30be53a9998dd247daf758847f244f82d430be71de6e"},
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
@@ -793,7 +806,7 @@ func TestExternalStatusRejectedRacingCompletionLeavesCompletedTxUntouched(t *tes
 					BlockHash:   externalEventBlockHash,
 					BlockHeight: externalEventBlockHeight,
 					MerklePath:  merklePath.Hex(),
-				})
+				}, true)
 				require.NoError(t, minedErr)
 			}
 
@@ -819,7 +832,7 @@ func TestExternalStatusRejectedRacingCompletionLeavesCompletedTxUntouched(t *tes
 		Status:       rejectedStatus,
 		ExtraInfo:    "double spend attempted",
 		CompetingTxs: []string{"27a53423aa3e5d5c46bf30be53a9998dd247daf758847f244f82d430be71de6e"},
-	})
+	}, true)
 
 	// then: the race actually happened and the rejection was swallowed without changes:
 	require.True(t, completedConcurrently)
@@ -868,7 +881,7 @@ func TestExternalStatusRejectedWithoutEvidenceRacingCompletionLeavesCompletedTxU
 					BlockHash:   externalEventBlockHash,
 					BlockHeight: externalEventBlockHeight,
 					MerklePath:  merklePath.Hex(),
-				})
+				}, true)
 				require.NoError(t, minedErr)
 			}
 
@@ -892,7 +905,7 @@ func TestExternalStatusRejectedWithoutEvidenceRacingCompletionLeavesCompletedTxU
 	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: rejectedStatus,
-	})
+	}, true)
 
 	// then: the race actually happened and the rejection was swallowed without changes:
 	require.True(t, completedConcurrently)

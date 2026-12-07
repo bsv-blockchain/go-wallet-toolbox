@@ -144,7 +144,8 @@ func (d *Daemon) applyBroadcastEvent(ctx context.Context, ev wdk.BroadcastStatus
 	var result *wdk.ExternalTxStatusUpdateResult
 	var err error
 	for range broadcastApplyDeadlockAttempts {
-		result, err = d.storage.ProcessExternalTxStatusUpdate(ctx, ev)
+		// Unchanged events only need the reference and labels when they are forwarded.
+		result, err = d.storage.ProcessExternalTxStatusUpdate(ctx, ev, d.broadcasterStatusEvents != nil)
 		if err == nil || !strings.Contains(err.Error(), "deadlock detected") {
 			break
 		}
@@ -162,7 +163,9 @@ func (d *Daemon) applyBroadcastEvent(ctx context.Context, ev wdk.BroadcastStatus
 		return
 	}
 
-	d.broadcasterStatusEvents.Publish(d.broadcasterTxStatus(ctx, ev, result))
+	if d.broadcasterStatusEvents != nil {
+		d.broadcasterStatusEvents.Publish(d.broadcasterTxStatus(ctx, ev, result))
+	}
 
 	// The stream advanced the tx out of unsent/sending, so its POST result has not been
 	// applied (e.g. the POST failed or is still in flight). That result is skipped and not
@@ -210,6 +213,23 @@ func (d *Daemon) broadcasterTxStatus(ctx context.Context, ev wdk.BroadcastStatus
 	return msg
 }
 
+// groupByTxID splits a batch into per-tx event lists, keeping the stream order inside
+// each list.
+func groupByTxID(batch []wdk.BroadcastStatusEvent) [][]wdk.BroadcastStatusEvent {
+	index := make(map[string]int, len(batch))
+	var groups [][]wdk.BroadcastStatusEvent
+	for _, ev := range batch {
+		i, ok := index[ev.TxID]
+		if !ok {
+			i = len(groups)
+			index[ev.TxID] = i
+			groups = append(groups, nil)
+		}
+		groups[i] = append(groups[i], ev)
+	}
+	return groups
+}
+
 func splitBroadcasted(results []wdk.TxSynchronizedStatus) (broadcasted, other []wdk.TxSynchronizedStatus) {
 	for _, res := range results {
 		if res.Status.ToStandardizedStatus() == wdk.TxUpdateStatusBroadcasted {
@@ -221,8 +241,8 @@ func splitBroadcasted(results []wdk.TxSynchronizedStatus) (broadcasted, other []
 	return broadcasted, other
 }
 
-// applyBroadcastEventBatch applies a batch of SSE events with bounded
-// concurrency, forwards proven results, and persists the replay cursor once —
+// applyBroadcastEventBatch applies a batch of SSE events with bounded concurrency
+// across transactions, forwards proven results, and persists the replay cursor once —
 // to the last ID-carrying event of the batch — after every event in the batch
 // has been attempted. Failed events are logged and skipped (replaying them is
 // safe; the polling tasks are the safety net), matching the previous
@@ -230,9 +250,14 @@ func splitBroadcasted(results []wdk.TxSynchronizedStatus) (broadcasted, other []
 func (d *Daemon) applyBroadcastEventBatch(ctx context.Context, batch []wdk.BroadcastStatusEvent, cursorMu *sync.Mutex, lastEventID *string) {
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(broadcastApplyWorkers)
-	for _, ev := range batch {
+	for _, events := range groupByTxID(batch) {
+		// The events of one tx are applied (and published) serially, in stream order:
+		// applied in parallel, a later status could overtake an earlier one, e.g. MINED
+		// completing a tx before its RECEIVED moved it to unmined.
 		g.Go(func() error {
-			d.applyBroadcastEvent(gctx, ev)
+			for _, ev := range events {
+				d.applyBroadcastEvent(gctx, ev)
+			}
 			return nil // a failed event never fails the batch; the cursor still advances
 		})
 	}

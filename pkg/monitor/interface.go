@@ -22,7 +22,9 @@ type MonitoredStorage interface {
 
 	// ProcessExternalTxStatusUpdate applies a broadcaster-pushed lifecycle update
 	// (e.g. from the Arcade SSE stream). Known=false means the tx is not in this storage.
-	ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent) (*wdk.ExternalTxStatusUpdateResult, error)
+	// resolveUnchanged also looks up the reference and labels when the event changes no
+	// stored state; without it they are only set alongside a state change.
+	ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent, resolveUnchanged bool) (*wdk.ExternalTxStatusUpdateResult, error)
 
 	// GetKeyValue / SetKeyValue expose the key_value table for small instance state
 	// (e.g. the SSE replay cursor).

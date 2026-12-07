@@ -57,7 +57,9 @@ func (e BroadcastStatusEvent) StandardizedStatus() StandardizedTxStatus {
 type ExternalTxStatusUpdateResult struct {
 	// Known reports whether the transaction exists in this storage. Events for
 	// unknown transactions are ignored and must not be forwarded.
-	Known     bool
+	Known bool
+	// Reference and Labels are set alongside a state change; for an event that changed
+	// nothing only when the caller asked for them. They are empty if the lookup failed.
 	Reference string
 	Labels    []string
 	// Synchronized holds the statuses of transactions whose stored state changed.
