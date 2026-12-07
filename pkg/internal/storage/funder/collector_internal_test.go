@@ -10,7 +10,6 @@ import (
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/satoshi"
-	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/database/models"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/txutils"
 )
 
@@ -100,7 +99,7 @@ func TestCollector_SmallMinimumDesiredUTXOValue_ChangeIsDistributable(t *testing
 					require.NoError(t, err)
 
 					// when:
-					err = collector.allocateUTXO(&models.UserUTXO{
+					err = collector.allocateUTXO(Candidate{
 						OutputID:           1,
 						Satoshis:           txSats + inputFee.MustUInt64() + extra,
 						EstimatedInputSize: txutils.P2PKHEstimatedInputSize,
@@ -156,7 +155,7 @@ func TestCollector_MultipleAllocations_CountChangeOutputsSizeOnce(t *testing.T) 
 
 			// when:
 			for i, sats := range test.utxos {
-				err = collector.allocateUTXO(&models.UserUTXO{OutputID: uint(i + 1), Satoshis: sats, EstimatedInputSize: inputSize})
+				err = collector.allocateUTXO(Candidate{OutputID: uint(i + 1), Satoshis: sats, EstimatedInputSize: inputSize})
 				require.NoError(t, err)
 			}
 			result, err := collector.GetResult()
@@ -186,7 +185,7 @@ func TestCollector_ReportedCase_Count8Amount343(t *testing.T) {
 	require.NoError(t, err)
 
 	// when:
-	err = collector.allocateUTXO(&models.UserUTXO{
+	err = collector.allocateUTXO(Candidate{
 		OutputID:           1,
 		Satoshis:           txSats + inputFee.MustUInt64() + 370,
 		EstimatedInputSize: txutils.P2PKHEstimatedInputSize,

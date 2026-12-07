@@ -19,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/entity"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/metrics"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/specops"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/actionstore"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/database"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/database/genquery"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/database/models"
@@ -155,7 +156,7 @@ func NewGORMProvider(chain defs.BSVNetwork, services wdk.Services, opts ...Provi
 		actions: actions.New(
 			options.BackgroundBroadcasterContext,
 			log,
-			tunableFunder,
+			actionstore.SQL{Funder: tunableFunder, Repos: repos},
 			options.Commission,
 			repos,
 			&uow{db: db.DB, query: genquery.Use(db.DB), logger: log, random: options.Randomizer},

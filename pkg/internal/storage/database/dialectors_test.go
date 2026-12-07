@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/logging"
@@ -86,4 +87,13 @@ func TestSqliteDialector_WALDefaultsAppliedThroughFullPath(t *testing.T) {
 	var busyTimeout int
 	require.NoError(t, db.DB.Raw("PRAGMA busy_timeout;").Scan(&busyTimeout).Error)
 	require.Equal(t, 5000, busyTimeout)
+}
+
+func TestPostgresProtocolSelection(t *testing.T) {
+	for _, extended := range []bool{false, true} {
+		cfg := defs.DefaultDBConfig()
+		cfg.PostgreSQL.ExtendedProtocol = extended
+		dialect := postgresDialector(cfg).(*postgres.Dialector)
+		require.Equal(t, !extended, dialect.PreferSimpleProtocol)
+	}
 }

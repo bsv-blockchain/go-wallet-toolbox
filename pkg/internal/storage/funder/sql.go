@@ -64,11 +64,41 @@ type UTXORepository interface {
 	) ([]*models.UserUTXO, error)
 }
 
-type SQL struct {
-	logger                *slog.Logger
-	utxoRepository        UTXORepository
+// Candidate contains the coin data used by the fee and change calculation.
+type Candidate struct {
+	OutputID           uint
+	Satoshis           uint64
+	EstimatedInputSize uint64
+}
+
+// Candidates supplies eligible coins for one funding attempt. Amount and output
+// ID are ordered ascending for sufficient coins and descending for insufficient coins.
+type Candidates interface {
+	SmallestSufficient(ctx context.Context, query wdk.BoundedUTXOQuery, minimum uint64) (*Candidate, error)
+	LargestInsufficient(ctx context.Context, query wdk.BoundedUTXOQuery, maximum uint64, limit int) ([]Candidate, error)
+	Sweep(ctx context.Context, args FundArgs) ([]Candidate, error)
+}
+
+// Policy holds the backend-independent fee and change rules used to fund an
+// action. The change output cap can be updated at runtime.
+type Policy struct {
 	feeCalculator         *feeCalc
 	maxChangeOutputsPerTx atomic.Uint64
+}
+
+// NewPolicy builds a Policy from the fee model and the per-transaction change
+// output cap. A Constraints.MaxChangeOutputs value overrides the cap per call.
+func NewPolicy(model defs.FeeModel, maxChange uint64) *Policy {
+	p := &Policy{feeCalculator: newFeeCalculator(model)}
+	p.SetMaxChangeOutputsPerTx(maxChange)
+	return p
+}
+
+type SQL struct {
+	*Policy
+
+	logger         *slog.Logger
+	utxoRepository UTXORepository
 }
 
 // NewSQL creates a new SQL funder. maxChangeOutputsPerTx limits how many change outputs are created
@@ -79,20 +109,17 @@ type SQL struct {
 // of every subsequent child transaction. With the cap the UTXO pool builds gradually.
 func NewSQL(logger *slog.Logger, utxoRepository UTXORepository, feeModel defs.FeeModel, maxChangeOutputsPerTx uint64) *SQL {
 	logger = logging.Child(logger, "funderSQL")
-	feeCalculator := newFeeCalculator(feeModel)
 
-	s := &SQL{
+	return &SQL{
 		logger:         logger,
 		utxoRepository: utxoRepository,
-		feeCalculator:  feeCalculator,
+		Policy:         NewPolicy(feeModel, maxChangeOutputsPerTx),
 	}
-	s.maxChangeOutputsPerTx.Store(maxChangeOutputsPerTx)
-	return s
 }
 
 // SetMaxChangeOutputsPerTx updates the per-transaction change output cap at runtime.
 // Takes effect on the next Fund() call.
-func (f *SQL) SetMaxChangeOutputsPerTx(n uint64) {
+func (f *Policy) SetMaxChangeOutputsPerTx(n uint64) {
 	f.maxChangeOutputsPerTx.Store(n)
 }
 
@@ -137,7 +164,6 @@ type FundArgs struct {
 	IsSweep            bool
 	Existing           int64
 	Constraints        Constraints
-	Tx                 *gorm.DB
 }
 
 // Fund selects and allocates UTXOs to cover targetSat within the provided DB transaction tx.
@@ -168,13 +194,64 @@ func (f *SQL) Fund(
 		IncludeSending:     includeSending,
 		IsSweep:            isSweep,
 		Existing:           existing,
-		Tx:                 tx,
-	})
+	}, tx)
 }
 
 // FundWithConstraints is Fund with per-call Constraints; the zero-value
 // Constraints field reproduces Fund exactly.
-func (f *SQL) FundWithConstraints(ctx context.Context, args FundArgs) (*Result, error) {
+func (f *SQL) FundWithConstraints(ctx context.Context, args FundArgs, tx *gorm.DB) (*Result, error) {
+	return f.Policy.Fund(ctx, args, sqlCandidates{f, tx})
+}
+
+type sqlCandidates struct {
+	f  *SQL
+	tx *gorm.DB
+}
+
+func sqlCandidate(row *models.UserUTXO) Candidate {
+	return Candidate{OutputID: row.OutputID, Satoshis: row.Satoshis, EstimatedInputSize: row.EstimatedInputSize}
+}
+
+func sqlCandidatesFromRows(rows []*models.UserUTXO) []Candidate {
+	coins := make([]Candidate, len(rows))
+	for i, row := range rows {
+		coins[i] = sqlCandidate(row)
+	}
+	return coins
+}
+
+func (s sqlCandidates) SmallestSufficient(ctx context.Context, q wdk.BoundedUTXOQuery, target uint64) (*Candidate, error) {
+	row, err := s.f.utxoRepository.FindSmallestSufficientUTXOForUpdate(ctx, s.tx, q, target)
+	if err != nil || row == nil {
+		return nil, err
+	}
+	coin := sqlCandidate(row)
+	return &coin, nil
+}
+
+func (s sqlCandidates) LargestInsufficient(ctx context.Context, q wdk.BoundedUTXOQuery, target uint64, limit int) ([]Candidate, error) {
+	rows, err := s.f.utxoRepository.FindLargestInsufficientUTXOsForUpdate(ctx, s.tx, q, target, limit)
+	if err != nil {
+		return nil, err
+	}
+	return sqlCandidatesFromRows(rows), nil
+}
+
+func (s sqlCandidates) Sweep(ctx context.Context, args FundArgs) ([]Candidate, error) {
+	pool, err := s.f.loadUTXOPool(ctx, s.tx, args.UserID, args.Basket.Name, args.ForbiddenOutputIDs, args.IncludeSending)
+	if err != nil {
+		return nil, err
+	}
+	return sqlCandidatesFromRows(pool.all()), nil
+}
+
+// Fund selects inputs that cover args.TargetSat plus fees and sizes the change.
+// It allocates priority outputs first, then either every eligible coin for a
+// sweep or bounded best-fit picks from coins, tier by tier. coins must read
+// from the caller's write attempt: Fund reserves nothing itself, so the caller
+// claims the returned AllocatedUTXOs in the same attempt. It returns
+// wdk.ErrNotEnoughFunds when the eligible coins cannot cover the target.
+func (f *Policy) Fund(ctx context.Context, args FundArgs, coins Candidates) (*Result, error) {
 	maxChangeOutputs := f.maxChangeOutputsPerTx.Load()
 	if args.Constraints.MaxChangeOutputs > 0 {
 		maxChangeOutputs = args.Constraints.MaxChangeOutputs
@@ -195,7 +272,7 @@ func (f *SQL) FundWithConstraints(ctx context.Context, args FundArgs) (*Result, 
 	}
 
 	// Phase 1: Allocate priority outputs (noSend change from prior TXs in same batch).
-	if err = f.allocatePriorityOutputs(collector, args.PriorityOutputs, args.ForbiddenOutputIDs, args.IsSweep); err != nil {
+	if err = allocatePriorityOutputs(collector, args.PriorityOutputs, args.ForbiddenOutputIDs, args.IsSweep); err != nil {
 		return nil, err
 	}
 	if !args.IsSweep && collector.IsFunded() {
@@ -204,11 +281,11 @@ func (f *SQL) FundWithConstraints(ctx context.Context, args FundArgs) (*Result, 
 
 	// Phase 2: Sweep mode — load every eligible UTXO and allocate everything.
 	if args.IsSweep {
-		pool, poolErr := f.loadUTXOPool(ctx, args.Tx, args.UserID, args.Basket.Name, args.ForbiddenOutputIDs, args.IncludeSending)
+		pool, poolErr := coins.Sweep(ctx, args)
 		if poolErr != nil {
 			return nil, poolErr
 		}
-		return f.allocateSweep(collector, pool)
+		return allocateSweep(collector, pool)
 	}
 
 	// Phase 3: Bounded tiered best-fit selection — per-allocation target-aware
@@ -217,7 +294,7 @@ func (f *SQL) FundWithConstraints(ctx context.Context, args FundArgs) (*Result, 
 	// Every row allocated is appended to the exclusion list: our own row locks
 	// don't block our own queries and reserved_by_id stays NULL until
 	// reserveUTXOs runs, so without the exclusion the same row would be returned again.
-	allocator := f.newBoundedAllocator(args.Tx, args.UserID, args.Basket.Name, collector, args.ForbiddenOutputIDs)
+	allocator := newBoundedAllocator(coins, args.UserID, args.Basket.Name, collector, args.ForbiddenOutputIDs)
 	if err = allocator.run(ctx, resolveTiers(args.IncludeSending, args.Constraints.Tiers)); err != nil {
 		return nil, err
 	}
@@ -240,16 +317,15 @@ func resolveTiers(includeSending bool, tierOverride []wdk.UTXOStatus) []wdk.UTXO
 }
 
 // newBoundedAllocator builds the per-call allocator that funds via micro-queries.
-func (f *SQL) newBoundedAllocator(
-	tx *gorm.DB,
+func newBoundedAllocator(
+	coins Candidates,
 	userID int,
 	basketName string,
 	collector *utxoCollector,
 	forbiddenOutputIDs []uint,
 ) *boundedAllocator {
 	return &boundedAllocator{
-		repo:       f.utxoRepository,
-		tx:         tx,
+		coins:      coins,
 		userID:     userID,
 		basketName: basketName,
 		collector:  collector,
@@ -263,8 +339,7 @@ func (f *SQL) newBoundedAllocator(
 // own row locks don't block our own queries and reserved_by_id stays NULL until reserveUTXOs
 // runs, so without the exclusion the same row would be returned again.
 type boundedAllocator struct {
-	repo       UTXORepository
-	tx         *gorm.DB
+	coins      Candidates
 	userID     int
 	basketName string
 	collector  *utxoCollector
@@ -316,19 +391,19 @@ func (a *boundedAllocator) fromTier(ctx context.Context, tier wdk.UTXOStatus, re
 		ExcludedOutputIDs: a.excluded,
 	}
 
-	utxo, err := a.repo.FindSmallestSufficientUTXOForUpdate(ctx, a.tx, q, remaining.MustUInt64())
+	utxo, err := a.coins.SmallestSufficient(ctx, q, remaining.MustUInt64())
 	if err != nil {
 		return false, fmt.Errorf("failed to find sufficient utxo: %w", err)
 	}
 	if utxo != nil {
-		if err = a.collector.allocateUTXO(utxo); err != nil {
+		if err = a.collector.allocateUTXO(*utxo); err != nil {
 			return false, fmt.Errorf("failed to allocate utxo: %w", err)
 		}
 		a.excluded = append(a.excluded, utxo.OutputID)
 		return true, nil
 	}
 
-	batch, err := a.repo.FindLargestInsufficientUTXOsForUpdate(ctx, a.tx, q, remaining.MustUInt64(), insufficientBatchSize)
+	batch, err := a.coins.LargestInsufficient(ctx, q, remaining.MustUInt64(), insufficientBatchSize)
 	if err != nil {
 		return false, fmt.Errorf("failed to find insufficient utxos: %w", err)
 	}
@@ -350,7 +425,7 @@ func (a *boundedAllocator) fromTier(ctx context.Context, tier wdk.UTXOStatus, re
 // batch[i]; so we stop draining and re-enter the outer loop, whose sufficient query finds
 // that row. Allocating batch[i] anyway would merely overfund harmlessly, but it would
 // diverge from the old selection.
-func (a *boundedAllocator) drainBatch(batch []*models.UserUTXO) (bool, error) {
+func (a *boundedAllocator) drainBatch(batch []Candidate) (bool, error) {
 	allocated := false
 	for _, u := range batch {
 		if a.collector.IsFunded() {
@@ -369,8 +444,8 @@ func (a *boundedAllocator) drainBatch(batch []*models.UserUTXO) (bool, error) {
 	return allocated, nil
 }
 
-func (f *SQL) allocateSweep(collector *utxoCollector, pool *utxoPool) (*Result, error) {
-	for _, utxo := range pool.all() {
+func allocateSweep(collector *utxoCollector, pool []Candidate) (*Result, error) {
+	for _, utxo := range pool {
 		if err := collector.allocateUTXO(utxo); err != nil {
 			return nil, fmt.Errorf("failed to allocate utxo in sweep: %w", err)
 		}
@@ -378,7 +453,7 @@ func (f *SQL) allocateSweep(collector *utxoCollector, pool *utxoPool) (*Result, 
 	return collector.GetResult()
 }
 
-func (f *SQL) allocatePriorityOutputs(collector *utxoCollector, priorityOutputs []*entity.Output, forbiddenOutputIDs []uint, isSweep bool) error {
+func allocatePriorityOutputs(collector *utxoCollector, priorityOutputs []*entity.Output, forbiddenOutputIDs []uint, isSweep bool) error {
 	forbiddenIDs := make(map[uint]struct{}, len(forbiddenOutputIDs))
 	for _, id := range forbiddenOutputIDs {
 		forbiddenIDs[id] = struct{}{}
@@ -394,18 +469,10 @@ func (f *SQL) allocatePriorityOutputs(collector *utxoCollector, priorityOutputs 
 			return fmt.Errorf("failed to convert output satoshis: %d to uint64: %w", output.Satoshis, err)
 		}
 
-		var basket string
-		if output.BasketName != nil {
-			basket = *output.BasketName
-		}
-
-		utxo := &models.UserUTXO{
-			UserID:             output.UserID,
+		utxo := Candidate{
 			OutputID:           output.ID,
-			BasketName:         basket,
 			Satoshis:           sats,
 			EstimatedInputSize: txutils.EstimatedInputSizeByType(wdk.OutputType(output.Type)),
-			CreatedAt:          output.CreatedAt,
 		}
 
 		if err = collector.allocateUTXO(utxo); err != nil {
@@ -575,7 +642,7 @@ func (c *utxoCollector) GetResult() (*Result, error) {
 	return nil, wdk.ErrNotEnoughFunds
 }
 
-func (c *utxoCollector) allocateUTXO(utxo *models.UserUTXO) (err error) {
+func (c *utxoCollector) allocateUTXO(utxo Candidate) (err error) {
 	c.addToAllocated(utxo)
 
 	err = c.increaseSize(utxo.EstimatedInputSize)
@@ -596,7 +663,7 @@ func (c *utxoCollector) allocateUTXO(utxo *models.UserUTXO) (err error) {
 	return nil
 }
 
-func (c *utxoCollector) addToAllocated(utxo *models.UserUTXO) {
+func (c *utxoCollector) addToAllocated(utxo Candidate) {
 	c.allocatedUTXOs = append(c.allocatedUTXOs, &UTXO{
 		OutputID: utxo.OutputID,
 		Satoshis: satoshi.MustFrom(utxo.Satoshis),

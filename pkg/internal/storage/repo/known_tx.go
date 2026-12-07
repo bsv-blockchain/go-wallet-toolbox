@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"gorm.io/gen"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	pkgentity "github.com/bsv-blockchain/go-wallet-toolbox/pkg/entity"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/database/genquery"
@@ -138,6 +139,53 @@ var KnownTxClaimableForBroadcastStatuses = []wdk.ProvenTxReqStatus{
 	wdk.ProvenTxStatusUnknown,
 }
 
+// QueueDelayedBroadcast persists the recoverable queue entry and promotes its
+// unspent wallet change in one commit. An abort or post claim that wins the
+// KnownTx row first must never be undone by a delayed producer.
+func (p *KnownTx) QueueDelayedBroadcast(ctx context.Context, txID string) (wdk.ProvenTxReqStatus, error) {
+	var err error
+	ctx, span := tracing.StartTracing(ctx, "Repository-KnownTx-QueueDelayedBroadcast", attribute.String("TxID", txID))
+	defer func() {
+		tracing.EndTracing(span, err)
+	}()
+
+	status := wdk.ProvenTxStatusUnsent
+	err = runInTransaction(ctx, p.db, p.retry, func(tx *gorm.DB) error {
+		result := tx.Model(&models.KnownTx{}).
+			Where("tx_id = ? AND status IN ?", txID, []wdk.ProvenTxReqStatus{
+				wdk.ProvenTxStatusUnprocessed, wdk.ProvenTxStatusUnsent, wdk.ProvenTxStatusNoSend,
+				wdk.ProvenTxStatusUnknown, wdk.ProvenTxStatusNonFinal,
+			}).
+			UpdateColumn(statusColumn, wdk.ProvenTxStatusUnsent)
+		if result.Error != nil {
+			return result.Error
+		}
+
+		if result.RowsAffected == 0 {
+			var known models.KnownTx
+			if e := tx.Select("status").First(&known, "tx_id = ?", txID).Error; e != nil {
+				return e
+			}
+			status = known.Status
+			// MySQL can report zero changed rows for an already-unsent row.
+			if status != wdk.ProvenTxStatusUnsent {
+				return nil
+			}
+		}
+		status = wdk.ProvenTxStatusUnsent
+		if e := tx.Model(&models.Transaction{}).
+			Where("tx_id = ? AND status = ?", txID, wdk.TxStatusUnprocessed).
+			Update(statusColumn, wdk.TxStatusSending).Error; e != nil {
+			return e
+		}
+		return indexSendingChange(ctx, p.query.BindTx(tx), txID)
+	})
+	if err != nil {
+		return "", fmt.Errorf("queue delayed broadcast for %s: %w", txID, err)
+	}
+	return status, nil
+}
+
 // ClaimKnownTxsForBroadcast takes ownership of the given transactions for an imminent post:
 // it moves every claimable row to 'sending' (flagging was_broadcast) and returns the txIDs
 // that were actually claimed.
@@ -160,8 +208,13 @@ func (p *KnownTx) ClaimKnownTxsForBroadcast(ctx context.Context, txIDs []string)
 	var claimed []string
 	err = runInTransaction(ctx, p.db, p.retry, func(tx *gorm.DB) error {
 		var rows []*models.KnownTx
-		if findErr := tx.Model(&models.KnownTx{}).
-			Select("tx_id").
+		// Hold the rows until the guarded update commits. Otherwise an abort
+		// between this SELECT and UPDATE can leave an unclaimed ID in the result.
+		rowsToClaim := tx.Model(&models.KnownTx{}).Order("tx_id")
+		if tx.Name() != "sqlite" {
+			rowsToClaim = rowsToClaim.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if findErr := rowsToClaim.Select("tx_id").
 			Where("tx_id IN ?", txIDs).
 			Where(statusInCondition, KnownTxClaimableForBroadcastStatuses).
 			Find(&rows).Error; findErr != nil {

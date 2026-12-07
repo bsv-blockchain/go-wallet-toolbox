@@ -14,6 +14,7 @@ import (
 const (
 	modeEnvVar = "TEST_DB_MODE"
 	nameEnvVar = "TEST_DB_NAME"
+	portEnvVar = "TEST_DB_PORT"
 
 	defaultPostgresDBName  = "postgres"
 	fileDbConnectionString = "file:storage.test.sqlite"
@@ -58,6 +59,7 @@ type PostgresMode struct {
 	User     string
 	Password string
 	Host     string
+	Port     string
 }
 
 func (m *PostgresMode) ModeName() string {
@@ -73,6 +75,7 @@ func checkPostgresMode() (ok bool, mode PostgresMode) {
 		mode.DBName = defaultPostgresDBName
 	}
 	mode.Host = "localhost"
+	mode.Port = os.Getenv(portEnvVar)
 	mode.User = "postgres"
 	mode.Password = "postgres"
 	return true, mode

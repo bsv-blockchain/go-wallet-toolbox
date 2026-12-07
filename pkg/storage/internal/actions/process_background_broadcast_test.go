@@ -79,6 +79,7 @@ type bgStubServices struct {
 	rec     *callRecorder
 	result  wdk.PostFromBeefResult
 	postErr error
+	onPost  func()
 
 	postedTxIDs []string
 }
@@ -86,6 +87,9 @@ type bgStubServices struct {
 func (b *bgStubServices) PostFromBEEF(_ context.Context, _ *transaction.Beef, txIDs []string) (wdk.PostFromBeefResult, error) {
 	b.rec.record("post")
 	b.postedTxIDs = txIDs
+	if b.onPost != nil {
+		b.onPost()
+	}
 	return b.result, b.postErr
 }
 
