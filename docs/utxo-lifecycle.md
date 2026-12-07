@@ -360,6 +360,31 @@ reconciles transaction rows against their proof requests; statuses that only tha
 advances do not advance here. Purge and action-batch cleanup also have no counterpart, the
 latter because there is no action batching in this implementation.
 
+### Known parity gaps
+
+Tracked in `plans/`, and mirrored in the ts-stack page's difference list:
+
+| Issue | Gap |
+|---|---|
+| `issue-818-internalize-broadcast.md` | `InternalizeAction` broadcasts in band in TypeScript, only queues here |
+| `issue-819-process-action-error-fields.md` | `WERR_REVIEW_ACTIONS` lacks `txid`, `tx`, `sendWithResults`, `reviewActionResults`, `noSendChange`; `SignAction` `noSendChange` incomplete |
+| `issue-820-list-outputs-include-labels.md` | `ListOutputs` `includeLabels` |
+| `issue-821-list-outputs-known-txids.md` | `knownTxids` and BEEF trimming |
+| `issue-822-list-actions-brc114-time.md` | BRC-114 time-control labels in `ListActions` |
+| `issue-776-inputbeef-json-array.md` | `inputBEEF` JSON wire format against TypeScript storage servers |
+| `issue-769-cert-type-serial-wire.md` | certificate type and serial wire format |
+
+One further difference is not yet tracked as an issue:
+
+- **The V1 storage client returns empty results for two methods.**
+  `findOutputBasketsAuth` and `findOutputsAuth` in `pkg/storage/client.go` return empty
+  collections with a nil error, which a caller cannot distinguish from a genuine empty
+  result. `SetActive` and `ProcessSyncChunk` return not-implemented errors.
+
+Conformance vectors here are vendored: ten of the twenty-eight BRC-100 vector files,
+pinned by `conformance/SOURCE`. The remaining eighteen are not exercised against this
+implementation.
+
 ### See also
 
 - [`docs/storage.md`](./storage.md) — storage components and configuration
