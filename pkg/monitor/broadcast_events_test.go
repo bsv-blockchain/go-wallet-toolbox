@@ -71,11 +71,14 @@ type fakeErrorStorage struct {
 	*testabilities.MockStorage
 
 	errOnTxID string
+	// errResult is returned with the injected error, as the storage does for a known tx
+	// whose apply failed. Nil means it is not known whether the tx is known.
+	errResult *wdk.ExternalTxStatusUpdateResult
 }
 
 func (f *fakeErrorStorage) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent, resolveUnchanged bool) (*wdk.ExternalTxStatusUpdateResult, error) {
 	if ev.TxID == f.errOnTxID {
-		return nil, errors.New("injected storage error")
+		return f.errResult, errors.New("injected storage error")
 	}
 	return f.MockStorage.ProcessExternalTxStatusUpdate(ctx, ev, resolveUnchanged)
 }
@@ -333,6 +336,53 @@ func TestBroadcastEvents_StorageErrorDoesNotStopStream(t *testing.T) {
 		}
 		return false
 	}, 5*time.Second, time.Millisecond)
+}
+
+// An event for a known tx whose apply fails (e.g. a MINED frame whose merkle root the
+// chain tracker cannot verify yet) is still forwarded on the broadcaster status channel:
+// the cursor moves past it, so it is never replayed. It changed nothing, so nothing else
+// is published.
+func TestBroadcastEvents_FailedApplyForKnownTxStillForwarded(t *testing.T) {
+	t.Parallel()
+
+	logger := logging.NewTestLogger(t)
+	ch := make(chan wdk.CurrentTxStatus, 10)
+	storage := &fakeErrorStorage{
+		MockStorage: &testabilities.MockStorage{},
+		errOnTxID:   "failing-tx",
+		errResult:   &wdk.ExternalTxStatusUpdateResult{Known: true, Reference: "ref-failing-tx"},
+	}
+	streamer := newFakeStreamer([]wdk.BroadcastStatusEvent{
+		{EventID: "e1", TxID: "failing-tx", Status: "MINED", BlockHash: "block-hash", BlockHeight: 100},
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	daemon, err := monitor.NewDaemon(logger, storage, monitor.DefaultDaemonEventOptions(
+		monitor.WithBroadcastEventStream(streamer),
+		monitor.WithBroadcastedTxChannel(ch),
+		monitor.WithProvenTxChannel(ch),
+		monitor.WithBroadcasterStatusChannel(ch),
+	))
+	require.NoError(t, err)
+	require.NoError(t, daemon.Start(ctx, nil))
+
+	var msg wdk.CurrentTxStatus
+	select {
+	case msg = <-ch:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the event of the failed apply was not forwarded")
+	}
+
+	cancel()
+	require.NoError(t, daemon.Stop(context.Background()))
+
+	assert.Equal(t, "failing-tx", msg.TxID)
+	assert.Equal(t, wdk.TxUpdateStatusMined, msg.Status)
+	assert.Equal(t, "block-hash", msg.BlockHash)
+	assert.Equal(t, "ref-failing-tx", msg.Reference)
+	assert.Empty(t, ch, "a failed apply changed nothing, so it publishes no broadcasted or proven event")
 }
 
 func TestBroadcastEvents_EventIDPersistedOnStorageError(t *testing.T) {

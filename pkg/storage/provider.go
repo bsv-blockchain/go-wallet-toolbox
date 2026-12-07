@@ -1468,6 +1468,8 @@ func (p *Provider) ProcessNewTip(ctx context.Context, height uint32, hash string
 // Returns whether the tx is known to this storage, its reference and labels, and the
 // synchronized statuses for any tx whose stored state changed. When the event changes
 // nothing, the reference and labels are only looked up if resolveUnchanged is set.
+// A failed apply for a known tx returns the error with a Known result that has no
+// synchronized statuses, so the event can still be forwarded.
 func (p *Provider) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent, resolveUnchanged bool) (*wdk.ExternalTxStatusUpdateResult, error) {
 	var err error
 
@@ -1482,7 +1484,7 @@ func (p *Provider) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.Bro
 
 	results, err := p.actions.ProcessExternalTxStatusUpdate(ctx, ev, resolveUnchanged)
 	if err != nil {
-		return nil, fmt.Errorf("failed to process external tx status update: %w", err)
+		return results, fmt.Errorf("failed to process external tx status update: %w", err)
 	}
 
 	return results, nil

@@ -106,7 +106,9 @@ const externalBroadcastStatusHistoryNote = "externalBroadcastStatus"
 // transaction it returns the synchronized statuses for any stored-state change, with
 // its reference and labels. For an event that changes nothing, the reference and labels
 // cost two more queries, so they are only looked up when resolveUnchanged is set (the
-// caller forwards every event).
+// caller forwards every event). When the apply of an event for a known transaction
+// fails, nothing was changed: the error comes with a Known result without statuses, so
+// the caller can still forward the event.
 func (p *process) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent, resolveUnchanged bool) (result *wdk.ExternalTxStatusUpdateResult, resultErr error) {
 	ctx, span := tracing.StartTracing(ctx, "StorageActions-ProcessExternalTxStatusUpdate")
 	defer func() {
@@ -128,12 +130,17 @@ func (p *process) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.Broa
 	}
 
 	synchronized, err := p.applyExternalStatus(ctx, &ev, current)
-	if err != nil {
-		return nil, err
-	}
 
 	result = &wdk.ExternalTxStatusUpdateResult{Known: true, Synchronized: synchronized}
 	switch {
+	case err != nil:
+		// Every apply branch has a single, atomic write and nothing after it can fail, so
+		// a failed apply changed nothing.
+		result.Synchronized = nil
+		if resolveUnchanged {
+			result.Reference, result.Labels = p.referenceAndLabels(ctx, ev.TxID)
+		}
+		return result, err
 	case len(synchronized) > 0:
 		// The apply branches already looked the reference and labels up.
 		result.Reference, result.Labels = synchronized[0].Reference, synchronized[0].Labels

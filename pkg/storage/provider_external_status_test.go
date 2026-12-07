@@ -112,7 +112,12 @@ func TestExternalStatusMinedWithInvalidMerkleRootIsRejected(t *testing.T) {
 
 	// then:
 	require.Error(t, err)
-	require.Nil(t, result)
+
+	// and: the tx is still reported as known, with no state change, so the event can be forwarded:
+	require.NotNil(t, result)
+	require.True(t, result.Known)
+	require.Empty(t, result.Synchronized)
+	require.NotEmpty(t, result.Reference)
 
 	// and: the stored state is unchanged:
 	testabilities.ThenDBState(t, activeStorage).

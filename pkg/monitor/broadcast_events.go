@@ -157,14 +157,18 @@ func (d *Daemon) applyBroadcastEvent(ctx context.Context, ev wdk.BroadcastStatus
 			slog.String("eventID", ev.EventID),
 			slog.Any("error", err),
 		)
-		return
 	}
 	if result == nil || !result.Known {
 		return
 	}
 
+	// Forwarded even when the apply failed: the broadcaster reported the status either
+	// way, and the cursor moves past the event, so it is not replayed.
 	if d.broadcasterStatusEvents != nil {
 		d.broadcasterStatusEvents.Publish(d.broadcasterTxStatus(ctx, ev, result))
+	}
+	if err != nil {
+		return // nothing was applied, so there is no state change to report
 	}
 
 	// The stream advanced the tx out of unsent/sending, so its POST result has not been
