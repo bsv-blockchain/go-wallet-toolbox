@@ -40,8 +40,14 @@ type MockStorage struct {
 	ProcessNewTipCalled              atomic.Int64
 
 	ProcessExternalTxStatusUpdateCalled atomic.Int64
-	GetKeyValueCalled                   atomic.Int64
-	SetKeyValueCalled                   atomic.Int64
+	// ResolveUnchangedCalled counts ProcessExternalTxStatusUpdate calls with resolveUnchanged set.
+	ResolveUnchangedCalled atomic.Int64
+	GetKeyValueCalled      atomic.Int64
+	SetKeyValueCalled      atomic.Int64
+
+	// ExternalTxStatusResult, when set, decides what ProcessExternalTxStatusUpdate
+	// returns for an event (nil result = tx unknown to storage).
+	ExternalTxStatusResult func(ev wdk.BroadcastStatusEvent) *wdk.ExternalTxStatusUpdateResult
 
 	mu             sync.Mutex
 	keyValues      map[string][]byte
@@ -79,18 +85,26 @@ func (m *MockStorage) ProcessNewTip(_ context.Context, _ uint32, _ string) error
 	return nil
 }
 
-func (m *MockStorage) ProcessExternalTxStatusUpdate(_ context.Context, ev wdk.BroadcastStatusEvent) ([]wdk.TxSynchronizedStatus, error) {
+func (m *MockStorage) ProcessExternalTxStatusUpdate(_ context.Context, ev wdk.BroadcastStatusEvent, resolveUnchanged bool) (*wdk.ExternalTxStatusUpdateResult, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.externalEvents = append(m.externalEvents, ev)
+	if resolveUnchanged {
+		m.ResolveUnchangedCalled.Add(1)
+	}
 
 	// Bump the call counter last, under the lock, so a test that waits for the
 	// counter to reach N is guaranteed to also observe N appended events. Events
 	// apply concurrently through a bounded worker pool, so incrementing before the
 	// append let the counter hit N while the Nth event was not yet recorded.
 	m.ProcessExternalTxStatusUpdateCalled.Add(1)
+	m.mu.Unlock()
 
-	return nil, nil
+	// Called without the lock, so a slow result (e.g. one that sleeps to stand in for a
+	// DB write) does not serialize the concurrent applies.
+	if m.ExternalTxStatusResult == nil {
+		return nil, nil
+	}
+	return m.ExternalTxStatusResult(ev), nil
 }
 
 // ExternalEvents returns the external status events received so far (in order).

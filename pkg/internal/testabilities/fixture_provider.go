@@ -45,6 +45,7 @@ type ProviderFixture interface {
 	// WithSSEProofs makes the storage see services that push proofs over Arcade SSE.
 	WithSSEProofs() ProviderFixture
 	WithLogger(logger *slog.Logger) ProviderFixture
+	WithBackgroundBroadcasterChannel(ch chan<- wdk.CurrentTxStatus) ProviderFixture
 
 	GORM() *storage.Provider
 	GORMWithCleanDatabase() *storage.Provider
@@ -67,6 +68,7 @@ type providerFixture struct {
 	changeBasket           defs.ChangeBasket
 	utxoManagement         defs.UTXOManagement
 	sseProofs              bool
+	broadcasterChannel     chan<- wdk.CurrentTxStatus
 	randomizer             wdk.Randomizer
 	services               wdk.Services
 	beefVerifierFixture    *beefVerifierFixture
@@ -157,6 +159,11 @@ func (p *providerFixture) WithLogger(logger *slog.Logger) ProviderFixture {
 	return p
 }
 
+func (p *providerFixture) WithBackgroundBroadcasterChannel(ch chan<- wdk.CurrentTxStatus) ProviderFixture {
+	p.broadcasterChannel = ch
+	return p
+}
+
 func (p *providerFixture) withServices() ProviderFixture {
 	p.ARC().IsUpAndRunning()
 
@@ -215,6 +222,7 @@ func (p *providerFixture) GORMWithCleanDatabase() *storage.Provider {
 		storage.WithReorg(p.reorg),
 		storage.WithChangeBasket(p.changeBasket),
 		storage.WithUTXOManagement(p.utxoManagement),
+		storage.WithBackgroundBroadcasterChannel(p.broadcasterChannel),
 	}
 	activeStorage, err := storage.NewGORMProvider(p.network, p.storageServices(), append(options, p.providerOptions...)...)
 	p.require.NoError(err)

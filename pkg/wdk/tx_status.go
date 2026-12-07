@@ -264,6 +264,21 @@ const (
 	TxUpdateStatusAborted StandardizedTxStatus = "aborted"
 )
 
+// Broadcaster lifecycle statuses, published on the broadcaster status channel (one per
+// Arcade SSE event). MINED, REJECTED, DOUBLE_SPEND_ATTEMPTED and UNKNOWN reuse
+// TxUpdateStatusMined, TxUpdateStatusInvalidTx, TxUpdateStatusDoubleSpend and
+// TxUpdateStatusUnknown.
+const (
+	TxUpdateStatusReceived          StandardizedTxStatus = "received"
+	TxUpdateStatusSentToNetwork     StandardizedTxStatus = "sentToNetwork"
+	TxUpdateStatusAcceptedByNetwork StandardizedTxStatus = "acceptedByNetwork"
+	TxUpdateStatusSeenOnNetwork     StandardizedTxStatus = "seenOnNetwork"
+	TxUpdateStatusSeenMultipleNodes StandardizedTxStatus = "seenMultipleNodes"
+	TxUpdateStatusStumpProcessing   StandardizedTxStatus = "stumpProcessing"
+	TxUpdateStatusImmutable         StandardizedTxStatus = "immutable"
+	TxUpdateStatusPendingRetry      StandardizedTxStatus = "pendingRetry"
+)
+
 // String returns the string representation of StandardizedTxStatus
 func (s StandardizedTxStatus) String() string {
 	return string(s)

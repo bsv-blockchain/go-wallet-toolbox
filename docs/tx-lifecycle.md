@@ -107,14 +107,14 @@ means the row is left for `send_waiting` to pick up.
 
 | ID | Trigger | Sequence | Writes | Hands off |
 |---|---|---|---|---|
-| **B1** | Delayed queue item. 10 workers, queue of 1000. | Unmined parent posted? A parent this pool was not asked to post is looked up in the database: if it is not waiting to be sent, the child goes ahead. Otherwise the child waits (up to 30 s for a parent this pool posts, 500 ms for one left to C1) and is **never posted ahead of its parent** → re-claim (`ClaimKnownTxsForBroadcast`) → post | `sending`, `was_broadcast=true`, `attempts+1`. `TxBroadcasted` event when the provider is built with `WithBackgroundBroadcasterChannel`. | → P. Queue full, parent wait expired, parent's post failed, post error or restart → C1. |
+| **B1** | Delayed queue item. 10 workers, queue of 1000. | Unmined parent posted? A parent this pool was not asked to post is looked up in the database: if it is not waiting to be sent, the child goes ahead. Otherwise the child waits (up to 30 s for a parent this pool posts, 500 ms for one left to C1) and is **never posted ahead of its parent** → re-claim (`ClaimKnownTxsForBroadcast`) → post | `sending`, `was_broadcast=true`, `attempts+1`. When the provider is built with `WithBackgroundBroadcasterChannel`: a `waiting` `TxBroadcasted` event when the tx is queued, and the post result as `TxBroadcasted` unless E1 already moved the tx past the broadcast stage (then E1 reports it). | → P. Queue full, parent wait expired, parent's post failed, post error or restart → C1. |
 | <a id="p-post-and-verdict"></a>**P** | Post and verdict, shared by A2, B1 and C1 | Circuit breaker open? → `POST /tx` (Arcade; ARC → WhatsOnChain → Bitails on transport failure) → double spend reported? confirm with `GET` ×3, 1 s apart → verdict | Success → `unmined`/`unproven` and change UTXOs created. Confirmed double spend → `doubleSpend`/`failed`. Invalid → `invalidTx`/`failed`. In both failure cases created outputs are not spendable and **inputs are not restored**. Service error → `sending`/`sending`. | Service error → C1 |
 
 #### Timer (monitor daemon; with the GORM lease locker only one instance runs each task)
 
 | ID | Trigger | Sequence | Writes | Hands off |
 |---|---|---|---|---|
-| **C1** | `send_waiting`: every 5 min, for rows at least 5 min old. At start-up it takes rows of any age. | Find KnownTx `unsent` + `sending` → claim → post per batch | as P. `TxBroadcasted` event. | → P |
+| **C1** | `send_waiting`: every 5 min, for rows at least 5 min old. At start-up it takes rows of any age. | Find KnownTx `unsent` + `sending` → claim → post per batch | as P. `TxBroadcasted` event, unless E1 already moved the tx past the broadcast stage. | → P |
 | **C2** | `check_for_proofs`: every 60 s, at most once per block, with Arcade only for txs with ≥ `proof_check_after_blocks` (2) blocks seen since broadcast (txs this wallet never posted, e.g. internalized, at once); without Arcade every unproven tx | Tip → block already checked? → overdue txs only → `GET` status at depth ≥ `blocks_delay` → merkle path → timeout? → janitor (`reviewKnownTxStatuses`) | Proof → `completed`/`completed`, UTXOs move to `mined`. No proof → `attempts+1`. At `attempts ≥ 100`: if posted → `unsent` (rebroadcast; budget `max_rebroadcast_attempts`, 0 = unlimited), otherwise `invalidTx`. Janitor: `invalidTx`/`doubleSpend` → Tx `failed`. `TxProven` event (the janitor writes emit none). | Timeout → C1 |
 | **C3** | `fail_abandoned`: every 5 min, rows older than 5 min | Find Tx `unsigned`, or Tx `unprocessed` whose KnownTx is `unprocessed` or missing → outputs unspent? → abort | as A3. No event. | — |
 | **C4** | `un_fail`: every 10 min | Find `unfail` → merkle path? | Found → `unmined`/`unproven`, outputs and UTXOs restored. Not found → `invalidTx`/`failed`, **inputs recreated**. No event. | — |
@@ -131,7 +131,7 @@ means the row is left for `send_waiting` to pick up.
 
 | ID | Trigger | Sequence | Writes | Hands off |
 |---|---|---|---|---|
-| **E1** | Status event, resumed from the saved cursor | Known and not terminal? → status? → merkle root valid? → REJECTED: confirm with `GET` ×3 | In flight → `unmined`/`unproven`. MINED → `completed`/`completed`. Confirmed double spend → `doubleSpend`/`failed`. Unconfirmed REJECTED → `unsent` (or `invalidTx` once the rebroadcast budget is spent). `TxProven` event. Cursor saved after each batch, **including when an apply fails**. | Unconfirmed → C1 |
+| **E1** | Status event, resumed from the saved cursor | Known and not terminal? → status? → merkle root valid? → REJECTED: confirm with `GET` ×3 | In flight → `unmined`/`unproven`. MINED → `completed`/`completed`. Confirmed double spend → `doubleSpend`/`failed`. Unconfirmed REJECTED → `unsent` (or `invalidTx` once the rebroadcast budget is spent). In flight → `unmined` is a `broadcasted` `TxBroadcasted` event (its post result is then skipped and not published); the other changes are `TxProven` events. Every event for a known tx is also published as a broadcaster status event (`received`, `seenOnNetwork`, …). Cursor saved after each batch, **including when an apply fails**. | Unconfirmed → C1 |
 
 #### Process start-up
 
@@ -175,6 +175,7 @@ sequenceDiagram
         A-->>Q: → doubleSpend|invalidTx / failed
     end
     Q-->>H: TxBroadcasted (when the event channel is configured)
+    Note over Q,H: waiting is published when the tx is queued.<br/>If E1 moves the tx first, E1 publishes broadcasted<br/>and the late post result is not published.
     A-->>M: SSE MINED (E1) or poll proof (C2)
     M->>W: completed / completed, UTXOs mined
     M-->>H: TxProven

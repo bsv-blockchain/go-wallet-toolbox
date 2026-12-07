@@ -2,13 +2,16 @@ package monitor
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 )
 
@@ -138,10 +141,11 @@ func (d *Daemon) handleBroadcastEvents(ctx context.Context, streamer BroadcastEv
 // are logged and swallowed: replaying an event is safe, and the polling tasks
 // are the safety net.
 func (d *Daemon) applyBroadcastEvent(ctx context.Context, ev wdk.BroadcastStatusEvent) {
-	var results []wdk.TxSynchronizedStatus
+	var result *wdk.ExternalTxStatusUpdateResult
 	var err error
 	for range broadcastApplyDeadlockAttempts {
-		results, err = d.storage.ProcessExternalTxStatusUpdate(ctx, ev)
+		// Unchanged events only need the reference and labels when they are forwarded.
+		result, err = d.storage.ProcessExternalTxStatusUpdate(ctx, ev, d.broadcasterStatusEvents != nil)
 		if err == nil || !strings.Contains(err.Error(), "deadlock detected") {
 			break
 		}
@@ -153,13 +157,96 @@ func (d *Daemon) applyBroadcastEvent(ctx context.Context, ev wdk.BroadcastStatus
 			slog.String("eventID", ev.EventID),
 			slog.Any("error", err),
 		)
+	}
+	if result == nil || !result.Known {
 		return
 	}
-	d.sendProvenEvents(results)
+
+	// Forwarded even when the apply failed: the broadcaster reported the status either
+	// way, and the cursor moves past the event, so it is not replayed.
+	if d.broadcasterStatusEvents != nil {
+		d.broadcasterStatusEvents.Publish(d.broadcasterTxStatus(ctx, ev, result))
+	}
+	if err != nil {
+		return // nothing was applied, so there is no state change to report
+	}
+
+	// The stream advanced the tx out of unsent/sending, so its POST result has not been
+	// applied (e.g. the POST failed or is still in flight). That result is skipped and not
+	// published when it lands, so "broadcasted" is reported here, on the same channel the
+	// broadcast path uses. Everything else (mined, double spend, requeue) is a proof-side
+	// update.
+	broadcasted, proven := splitBroadcasted(result.Synchronized)
+	d.publishTxStatuses(d.txBroadcastedEvents, broadcasted)
+	d.publishTxStatuses(d.txProvenEvents, proven)
 }
 
-// applyBroadcastEventBatch applies a batch of SSE events with bounded
-// concurrency, forwards proven results, and persists the replay cursor once —
+// broadcasterTxStatus converts a stream event for a known tx into the event published on
+// the broadcaster status channel.
+func (d *Daemon) broadcasterTxStatus(ctx context.Context, ev wdk.BroadcastStatusEvent, result *wdk.ExternalTxStatusUpdateResult) wdk.CurrentTxStatus {
+	msg := wdk.CurrentTxStatus{
+		TxID:        ev.TxID,
+		Status:      ev.StandardizedStatus(),
+		BlockHash:   ev.BlockHash,
+		BlockHeight: ev.BlockHeight,
+		Reference:   result.Reference,
+		Labels:      result.Labels,
+	}
+
+	if ev.MerklePath != "" {
+		merklePath, err := transaction.NewMerklePathFromHex(ev.MerklePath)
+		if err == nil {
+			msg.MerklePath = merklePath
+			msg.MerkleRoot, err = merklePath.ComputeRootHex(&ev.TxID)
+		}
+		if err != nil {
+			// The status is still worth delivering; the proven channel carries the verified proof.
+			d.logger.WarnContext(ctx, "Invalid merkle path on broadcast status event, publishing without it",
+				slog.String("txID", ev.TxID), slog.String("status", ev.Status), slog.Any("error", err))
+			msg.MerklePath, msg.MerkleRoot = nil, ""
+		}
+	}
+
+	if ev.ExtraInfo != "" || len(ev.CompetingTxs) > 0 {
+		msg.Error = &wdk.CurrentTxError{CompetingTxs: ev.CompetingTxs}
+		if ev.ExtraInfo != "" {
+			msg.Error.Errors = map[string]error{defs.ArcadeServiceName: errors.New(ev.ExtraInfo)}
+		}
+	}
+
+	return msg
+}
+
+// groupByTxID splits a batch into per-tx event lists, keeping the stream order inside
+// each list.
+func groupByTxID(batch []wdk.BroadcastStatusEvent) [][]wdk.BroadcastStatusEvent {
+	index := make(map[string]int, len(batch))
+	var groups [][]wdk.BroadcastStatusEvent
+	for _, ev := range batch {
+		i, ok := index[ev.TxID]
+		if !ok {
+			i = len(groups)
+			index[ev.TxID] = i
+			groups = append(groups, nil)
+		}
+		groups[i] = append(groups[i], ev)
+	}
+	return groups
+}
+
+func splitBroadcasted(results []wdk.TxSynchronizedStatus) (broadcasted, other []wdk.TxSynchronizedStatus) {
+	for _, res := range results {
+		if res.Status.ToStandardizedStatus() == wdk.TxUpdateStatusBroadcasted {
+			broadcasted = append(broadcasted, res)
+		} else {
+			other = append(other, res)
+		}
+	}
+	return broadcasted, other
+}
+
+// applyBroadcastEventBatch applies a batch of SSE events with bounded concurrency
+// across transactions, forwards proven results, and persists the replay cursor once —
 // to the last ID-carrying event of the batch — after every event in the batch
 // has been attempted. Failed events are logged and skipped (replaying them is
 // safe; the polling tasks are the safety net), matching the previous
@@ -167,9 +254,14 @@ func (d *Daemon) applyBroadcastEvent(ctx context.Context, ev wdk.BroadcastStatus
 func (d *Daemon) applyBroadcastEventBatch(ctx context.Context, batch []wdk.BroadcastStatusEvent, cursorMu *sync.Mutex, lastEventID *string) {
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(broadcastApplyWorkers)
-	for _, ev := range batch {
+	for _, events := range groupByTxID(batch) {
+		// The events of one tx are applied (and published) serially, in stream order:
+		// applied in parallel, a later status could overtake an earlier one, e.g. MINED
+		// completing a tx before its RECEIVED moved it to unmined.
 		g.Go(func() error {
-			d.applyBroadcastEvent(gctx, ev)
+			for _, ev := range events {
+				d.applyBroadcastEvent(gctx, ev)
+			}
 			return nil // a failed event never fails the batch; the cursor still advances
 		})
 	}

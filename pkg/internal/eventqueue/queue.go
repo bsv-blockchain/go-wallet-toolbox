@@ -33,8 +33,10 @@ const DefaultDrainTimeout = 30 * time.Second
 const (
 	StreamTxBroadcasted = "tx_broadcasted"
 	StreamTxProven      = "tx_proven"
-	StreamReorg         = "reorg"
-	StreamTip           = "tip"
+	// StreamBroadcasterStatus carries raw broadcaster lifecycle updates (Arcade SSE).
+	StreamBroadcasterStatus = "broadcaster_status"
+	StreamReorg             = "reorg"
+	StreamTip               = "tip"
 )
 
 // warnEvery logs a "subscriber falling behind" warning every N buffered events.
