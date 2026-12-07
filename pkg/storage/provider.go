@@ -19,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/entity"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/metrics"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/specops"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/actionstore"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/database"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/database/genquery"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/database/models"
@@ -155,7 +156,7 @@ func NewGORMProvider(chain defs.BSVNetwork, services wdk.Services, opts ...Provi
 		actions: actions.New(
 			options.BackgroundBroadcasterContext,
 			log,
-			tunableFunder,
+			actionstore.SQL{Funder: tunableFunder, Repos: repos},
 			options.Commission,
 			repos,
 			&uow{db: db.DB, query: genquery.Use(db.DB), logger: log, random: options.Randomizer},
@@ -1464,8 +1465,12 @@ func (p *Provider) ProcessNewTip(ctx context.Context, height uint32, hash string
 
 // ProcessExternalTxStatusUpdate applies a broadcaster-pushed lifecycle update
 // (e.g. from the Arcade SSE stream) rather than one discovered by polling.
-// Returns the synchronized statuses for any tx whose stored state changed.
-func (p *Provider) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent) ([]wdk.TxSynchronizedStatus, error) {
+// Returns whether the tx is known to this storage, its reference and labels, and the
+// synchronized statuses for any tx whose stored state changed. When the event changes
+// nothing, the reference and labels are only looked up if resolveUnchanged is set.
+// A failed apply for a known tx returns the error with a Known result that has no
+// synchronized statuses, so the event can still be forwarded.
+func (p *Provider) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent, resolveUnchanged bool) (*wdk.ExternalTxStatusUpdateResult, error) {
 	var err error
 
 	ctx, span := tracing.StartTracing(
@@ -1477,9 +1482,9 @@ func (p *Provider) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.Bro
 		tracing.EndTracing(span, err)
 	}()
 
-	results, err := p.actions.ProcessExternalTxStatusUpdate(ctx, ev)
+	results, err := p.actions.ProcessExternalTxStatusUpdate(ctx, ev, resolveUnchanged)
 	if err != nil {
-		return nil, fmt.Errorf("failed to process external tx status update: %w", err)
+		return results, fmt.Errorf("failed to process external tx status update: %w", err)
 	}
 
 	return results, nil

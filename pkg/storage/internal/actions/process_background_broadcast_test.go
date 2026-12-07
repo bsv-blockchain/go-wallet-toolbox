@@ -79,6 +79,7 @@ type bgStubServices struct {
 	rec     *callRecorder
 	result  wdk.PostFromBeefResult
 	postErr error
+	onPost  func()
 
 	postedTxIDs []string
 }
@@ -86,6 +87,9 @@ type bgStubServices struct {
 func (b *bgStubServices) PostFromBEEF(_ context.Context, _ *transaction.Beef, txIDs []string) (wdk.PostFromBeefResult, error) {
 	b.rec.record("post")
 	b.postedTxIDs = txIDs
+	if b.onPost != nil {
+		b.onPost()
+	}
 	return b.result, b.postErr
 }
 
@@ -114,6 +118,10 @@ type bgUowKnownTxRepo struct{ KnownTxRepo }
 
 func (bgUowKnownTxRepo) UpdateKnownTxStatus(_ context.Context, _ string, _ wdk.ProvenTxReqStatus, _ []wdk.ProvenTxReqStatus, _ []history.Builder) error {
 	return nil
+}
+
+func (bgUowKnownTxRepo) IsRequeuedForRebroadcast(_ context.Context, _ string) (bool, error) {
+	return false, nil
 }
 
 type bgUowUTXORepo struct{ UTXORepo }
@@ -261,6 +269,12 @@ func (s *bgOrderUowKnownTxRepo) UpdateKnownTxStatus(_ context.Context, txID stri
 	return nil
 }
 
+// IsRequeuedForRebroadcast is a read of the KnownTx already written above, so it is not
+// a write in the lock order this test pins and is not recorded.
+func (s *bgOrderUowKnownTxRepo) IsRequeuedForRebroadcast(_ context.Context, _ string) (bool, error) {
+	return false, nil
+}
+
 type bgOrderUowTxRepo struct {
 	TransactionsRepo
 
@@ -325,7 +339,7 @@ func TestUpdateSingleTx_WritesKnownTxBeforeTransactions(t *testing.T) {
 		knownTx := &bgOrderUowKnownTxRepo{rec: rec}
 		p := newProcess(knownTx, &bgOrderUowTxRepo{rec: rec}, &bgOrderUowUTXORepo{rec: rec})
 
-		_, _, err := p.updateSingleTx(context.Background(), txID, successResult, nil, nil, []string{txID}, "", nil)
+		_, _, _, err := p.updateSingleTx(context.Background(), txID, successResult, nil, nil, []string{txID}, "", nil)
 		require.NoError(t, err)
 
 		assert.Equal(t, []string{"known_tx", "transactions", "utxo"}, rec.snapshot())
@@ -336,7 +350,7 @@ func TestUpdateSingleTx_WritesKnownTxBeforeTransactions(t *testing.T) {
 		knownTx := &bgOrderUowKnownTxRepo{rec: rec}
 		p := newProcess(knownTx, &bgOrderUowTxRepo{rec: rec}, &bgOrderUowUTXORepo{rec: rec})
 
-		_, _, err := p.updateSingleTx(context.Background(), txID, successResult, nil, nil, []string{txID}, "", nil)
+		_, _, _, err := p.updateSingleTx(context.Background(), txID, successResult, nil, nil, []string{txID}, "", nil)
 		require.NoError(t, err)
 
 		assert.Subset(t, knownTx.skipStatusesSeen, wdk.ProvenTxReqBeyondBroadcastStageStatuses)
@@ -348,20 +362,22 @@ func TestUpdateSingleTx_WritesKnownTxBeforeTransactions(t *testing.T) {
 		rec := &callRecorder{}
 		p := newProcess(&bgOrderUowKnownTxRepo{rec: rec, skip: true}, &bgOrderUowTxRepo{rec: rec}, &bgOrderUowUTXORepo{rec: rec})
 
-		_, _, err := p.updateSingleTx(context.Background(), txID, successResult, nil, nil, []string{txID}, "", nil)
+		_, _, applied, err := p.updateSingleTx(context.Background(), txID, successResult, nil, nil, []string{txID}, "", nil)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"known_tx"}, rec.snapshot())
+		assert.False(t, applied, "a skipped known_tx write must not be reported as applied, so it is not published")
 	})
 
 	t.Run("a skipped transaction CAS keeps the known_tx transition and skips the rest", func(t *testing.T) {
 		rec := &callRecorder{}
 		p := newProcess(&bgOrderUowKnownTxRepo{rec: rec}, &bgOrderUowTxRepo{rec: rec, skip: true}, &bgOrderUowUTXORepo{rec: rec})
 
-		_, _, err := p.updateSingleTx(context.Background(), txID, successResult, nil, nil, []string{txID}, "", nil)
+		_, _, applied, err := p.updateSingleTx(context.Background(), txID, successResult, nil, nil, []string{txID}, "", nil)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"known_tx", "transactions"}, rec.snapshot())
+		assert.True(t, applied, "the known_tx transition happened, so the result is still published")
 	})
 }
 

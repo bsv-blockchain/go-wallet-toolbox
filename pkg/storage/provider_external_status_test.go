@@ -53,24 +53,24 @@ func TestExternalStatusMinedWithMerklePathInEvent(t *testing.T) {
 	given.Provider().BHS().OnMerkleRootVerifyResponse(externalEventBlockHeight, merkleRoot, testabilities.BHSMerkleRootConfirmed)
 
 	// when:
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		EventID:     "1000",
 		TxID:        txID,
 		Status:      minedStatus,
 		BlockHash:   externalEventBlockHash,
 		BlockHeight: externalEventBlockHeight,
 		MerklePath:  merklePath.Hex(),
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
-	require.Len(t, results, 1)
-	require.Equal(t, txID, results[0].TxID)
-	require.Equal(t, wdk.ProvenTxStatusCompleted, results[0].Status)
-	require.Equal(t, uint32(externalEventBlockHeight), results[0].BlockHeight)
-	require.Equal(t, externalEventBlockHash, results[0].BlockHash)
-	require.Equal(t, merkleRoot, results[0].MerkleRoot)
-	require.NotNil(t, results[0].MerklePath)
+	require.Len(t, result.Synchronized, 1)
+	require.Equal(t, txID, result.Synchronized[0].TxID)
+	require.Equal(t, wdk.ProvenTxStatusCompleted, result.Synchronized[0].Status)
+	require.Equal(t, uint32(externalEventBlockHeight), result.Synchronized[0].BlockHeight)
+	require.Equal(t, externalEventBlockHash, result.Synchronized[0].BlockHash)
+	require.Equal(t, merkleRoot, result.Synchronized[0].MerkleRoot)
+	require.NotNil(t, result.Synchronized[0].MerklePath)
 
 	// and:
 	thenDBState := testabilities.ThenDBState(t, activeStorage)
@@ -102,17 +102,22 @@ func TestExternalStatusMinedWithInvalidMerkleRootIsRejected(t *testing.T) {
 	given.Provider().BHS().OnMerkleRootVerifyResponse(externalEventBlockHeight, merkleRoot, "INVALID")
 
 	// when:
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:        txID,
 		Status:      minedStatus,
 		BlockHash:   externalEventBlockHash,
 		BlockHeight: externalEventBlockHeight,
 		MerklePath:  merklePath.Hex(),
-	})
+	}, true)
 
 	// then:
 	require.Error(t, err)
-	require.Empty(t, results)
+
+	// and: the tx is still reported as known, with no state change, so the event can be forwarded:
+	require.NotNil(t, result)
+	require.True(t, result.Known)
+	require.Empty(t, result.Synchronized)
+	require.NotEmpty(t, result.Reference)
 
 	// and: the stored state is unchanged:
 	testabilities.ThenDBState(t, activeStorage).
@@ -139,15 +144,15 @@ func TestExternalStatusMinedWithoutPathFallsBackToServices(t *testing.T) {
 	givenProvider.ARC().WhenQueryingTx(txID).WillReturnWithMindedTx()
 
 	// when:
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: minedStatus,
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
-	require.Len(t, results, 1)
-	require.Equal(t, wdk.ProvenTxStatusCompleted, results[0].Status)
+	require.Len(t, result.Synchronized, 1)
+	require.Equal(t, wdk.ProvenTxStatusCompleted, result.Synchronized[0].Status)
 
 	// and:
 	thenDBState := testabilities.ThenDBState(t, activeStorage)
@@ -181,16 +186,16 @@ func TestExternalStatusSeenAdvancesSendingToUnmined(t *testing.T) {
 	thenDBState.HasKnownTX(txID).WithStatus(wdk.ProvenTxStatusSending)
 
 	// when:
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		EventID: "2000",
 		TxID:    txID,
 		Status:  "SEEN_ON_NETWORK",
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
-	require.Len(t, results, 1)
-	require.Equal(t, wdk.ProvenTxStatusUnmined, results[0].Status)
+	require.Len(t, result.Synchronized, 1)
+	require.Equal(t, wdk.ProvenTxStatusUnmined, result.Synchronized[0].Status)
 
 	// and:
 	thenDBState.HasKnownTX(txID).WithStatus(wdk.ProvenTxStatusUnmined)
@@ -238,14 +243,14 @@ func TestExternalStatusArcadeBroadcastedStatusesAdvanceSendingToUnmined(t *testi
 			thenDBState := testabilities.ThenDBState(t, activeStorage)
 			thenDBState.HasKnownTX(txID).WithStatus(wdk.ProvenTxStatusSending)
 
-			results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+			result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 				EventID: "alias-" + status,
 				TxID:    txID,
 				Status:  status,
-			})
+			}, true)
 			require.NoError(t, err)
-			require.Len(t, results, 1)
-			require.Equal(t, wdk.ProvenTxStatusUnmined, results[0].Status)
+			require.Len(t, result.Synchronized, 1)
+			require.Equal(t, wdk.ProvenTxStatusUnmined, result.Synchronized[0].Status)
 			thenDBState.HasKnownTX(txID).WithStatus(wdk.ProvenTxStatusUnmined)
 			thenDBState.HasUserTransactionByTxID(testusers.Alice, txID).WithStatus(wdk.TxStatusUnproven)
 		})
@@ -270,20 +275,20 @@ func TestExternalStatusMinedSSEFrameWithBUMPCompletesTx(t *testing.T) {
 	given.Provider().BHS().OnMerkleRootVerifyResponse(externalEventBlockHeight, merkleRoot, testabilities.BHSMerkleRootConfirmed)
 
 	// Shape mirrors Arcade SSE data payload for a live MINED frame.
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		EventID:     "1745870512987654321",
 		TxID:        txID,
 		Status:      minedStatus,
 		BlockHash:   externalEventBlockHash,
 		BlockHeight: externalEventBlockHeight,
 		MerklePath:  merklePath.Hex(),
-	})
+	}, true)
 	require.NoError(t, err)
-	require.Len(t, results, 1)
-	require.Equal(t, wdk.ProvenTxStatusCompleted, results[0].Status)
-	require.Equal(t, merkleRoot, results[0].MerkleRoot)
-	require.NotNil(t, results[0].MerklePath)
-	require.Equal(t, merklePath.Hex(), results[0].MerklePath.Hex())
+	require.Len(t, result.Synchronized, 1)
+	require.Equal(t, wdk.ProvenTxStatusCompleted, result.Synchronized[0].Status)
+	require.Equal(t, merkleRoot, result.Synchronized[0].MerkleRoot)
+	require.NotNil(t, result.Synchronized[0].MerklePath)
+	require.Equal(t, merklePath.Hex(), result.Synchronized[0].MerklePath.Hex())
 
 	testabilities.ThenDBState(t, activeStorage).
 		HasKnownTX(txID).
@@ -313,16 +318,16 @@ func TestExternalStatusReceivedAdvancesSendingToUnmined(t *testing.T) {
 	thenDBState.HasKnownTX(txID).WithStatus(wdk.ProvenTxStatusSending)
 
 	// when:
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		EventID: "2100",
 		TxID:    txID,
 		Status:  "RECEIVED",
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
-	require.Len(t, results, 1)
-	require.Equal(t, wdk.ProvenTxStatusUnmined, results[0].Status)
+	require.Len(t, result.Synchronized, 1)
+	require.Equal(t, wdk.ProvenTxStatusUnmined, result.Synchronized[0].Status)
 
 	// and:
 	thenDBState.HasKnownTX(txID).WithStatus(wdk.ProvenTxStatusUnmined)
@@ -344,14 +349,14 @@ func TestExternalStatusUnsupportedStatusIsNoOp(t *testing.T) {
 	txID := signedTx.TxID().String()
 
 	// when:
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: "DOUBLE_SPEND_ATTEMPTED_MAYBE",
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
-	require.Empty(t, results)
+	require.Empty(t, result.Synchronized)
 
 	// and: the stored state is unchanged:
 	thenDBState := testabilities.ThenDBState(t, activeStorage)
@@ -378,14 +383,14 @@ func TestExternalStatusMinedWithoutPathAndNoProofIsLeftToPolling(t *testing.T) {
 	givenProvider.ARC().WhenQueryingTx(txID).WillReturnTransactionWithoutMerklePath()
 
 	// when:
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: minedStatus,
-	})
+	}, true)
 
 	// then: no error and no result - nothing was applied:
 	require.NoError(t, err)
-	require.Empty(t, results)
+	require.Empty(t, result.Synchronized)
 
 	// and: the stored state is unchanged:
 	testabilities.ThenDBState(t, activeStorage).
@@ -415,18 +420,18 @@ func TestExternalStatusMinedWithPathButNoBlockHashFallsBackToServices(t *testing
 
 	// when: the event carries a merkle path but no block hash:
 	merklePath := testutils.MockValidMerklePath(t, txID, externalEventBlockHeight)
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:        txID,
 		Status:      minedStatus,
 		BlockHeight: externalEventBlockHeight,
 		MerklePath:  merklePath.Hex(),
-	})
+	}, true)
 
 	// then: the tx is completed from the services' proof, never with an empty block hash:
 	require.NoError(t, err)
-	require.Len(t, results, 1)
-	require.Equal(t, wdk.ProvenTxStatusCompleted, results[0].Status)
-	require.NotEmpty(t, results[0].BlockHash)
+	require.Len(t, result.Synchronized, 1)
+	require.Equal(t, wdk.ProvenTxStatusCompleted, result.Synchronized[0].Status)
+	require.NotEmpty(t, result.Synchronized[0].BlockHash)
 
 	// and:
 	testabilities.ThenDBState(t, activeStorage).
@@ -450,19 +455,36 @@ func TestExternalStatusSeenAlreadyBroadcastIsNoOp(t *testing.T) {
 	txID := signedTx.TxID().String()
 
 	// when:
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: "SEEN_ON_MULTIPLE_NODES",
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
-	require.Empty(t, results)
+	require.Empty(t, result.Synchronized)
+
+	// and: the tx is still reported as known, with its reference, so the raw event can be forwarded:
+	require.True(t, result.Known)
+	require.NotEmpty(t, result.Reference)
 
 	// and:
 	testabilities.ThenDBState(t, activeStorage).
 		HasKnownTX(txID).
 		WithStatus(wdk.ProvenTxStatusUnmined)
+
+	// when: nobody forwards unchanged events:
+	result, err = activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+		TxID:   txID,
+		Status: "SEEN_ON_MULTIPLE_NODES",
+	}, false)
+
+	// then: the tx is known, but the reference and labels are not looked up:
+	require.NoError(t, err)
+	require.True(t, result.Known)
+	require.Empty(t, result.Synchronized)
+	require.Empty(t, result.Reference)
+	require.Empty(t, result.Labels)
 }
 
 // A REJECTED event for a transaction the network already knows is a false positive
@@ -488,7 +510,7 @@ func TestExternalStatusRejectedButTxKnownToNetworkIsNotFailed(t *testing.T) {
 		Status:       rejectedStatus,
 		ExtraInfo:    "double spend attempted",
 		CompetingTxs: []string{"27a53423aa3e5d5c46bf30be53a9998dd247daf758847f244f82d430be71de6e"},
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
@@ -517,17 +539,17 @@ func TestExternalStatusRejectedWithCompetingTxsConfirmedIsFailed(t *testing.T) {
 	given.Provider().WhatsOnChain().WillRespondOnTxStatusNotFound()
 
 	// when:
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:         txID,
 		Status:       rejectedStatus,
 		ExtraInfo:    "double spend attempted",
 		CompetingTxs: []string{"27a53423aa3e5d5c46bf30be53a9998dd247daf758847f244f82d430be71de6e"},
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
-	require.Len(t, results, 1)
-	require.Equal(t, wdk.ProvenTxStatusDoubleSpend, results[0].Status)
+	require.Len(t, result.Synchronized, 1)
+	require.Equal(t, wdk.ProvenTxStatusDoubleSpend, result.Synchronized[0].Status)
 
 	// and:
 	thenDBState := testabilities.ThenDBState(t, activeStorage)
@@ -556,16 +578,21 @@ func TestExternalStatusRejectedWithoutEvidenceIsRequeuedForRebroadcast(t *testin
 	// and: the network does not know the tx:
 	given.Provider().WhatsOnChain().WillRespondOnTxStatusNotFound()
 
+	// and: its change is spendable by any CreateAction:
+	testabilities.ThenDBState(t, activeStorage).
+		ChangeUTXOsOfTx(testusers.Alice, txID).
+		AllWithStatus(wdk.UTXOStatusUnproven)
+
 	// when:
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: rejectedStatus,
-	})
+	}, true)
 
 	// then: the tx is NOT failed, and is queued where send_waiting will actually retry it:
 	require.NoError(t, err)
-	require.Len(t, results, 1)
-	require.Equal(t, wdk.ProvenTxStatusUnsent, results[0].Status)
+	require.Len(t, result.Synchronized, 1)
+	require.Equal(t, wdk.ProvenTxStatusUnsent, result.Synchronized[0].Status)
 
 	thenDBState := testabilities.ThenDBState(t, activeStorage)
 	thenDBState.HasKnownTX(txID).
@@ -573,7 +600,10 @@ func TestExternalStatusRejectedWithoutEvidenceIsRequeuedForRebroadcast(t *testin
 		WithAttempts(0).
 		WithRebroadcastAttempts(1).
 		WasBroadcast(true)
-	thenDBState.HasUserTransactionByTxID(testusers.Alice, txID).WithStatus(wdk.TxStatusUnproven)
+	// and: the tx and its change are demoted to 'sending', so a non-delayed CreateAction
+	// no longer builds on a tx the network rejected:
+	thenDBState.HasUserTransactionByTxID(testusers.Alice, txID).WithStatus(wdk.TxStatusSending)
+	thenDBState.ChangeUTXOsOfTx(testusers.Alice, txID).AllWithStatus(wdk.UTXOStatusSending)
 }
 
 // A repeated REJECTED event for a tx already requeued (unsent) must be a no-op: the
@@ -595,18 +625,18 @@ func TestExternalStatusRejectedWhileAlreadyQueuedIsNoOp(t *testing.T) {
 	_, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: rejectedStatus,
-	})
+	}, true)
 	require.NoError(t, err)
 
 	// when: a second REJECTED event arrives while the tx sits in the queue:
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: rejectedStatus,
-	})
+	}, true)
 
 	// then: nothing changes (no double budget burn):
 	require.NoError(t, err)
-	require.Empty(t, results)
+	require.Empty(t, result.Synchronized)
 	testabilities.ThenDBState(t, activeStorage).
 		HasKnownTX(txID).
 		WithStatus(wdk.ProvenTxStatusUnsent).
@@ -638,7 +668,7 @@ func TestExternalStatusRejectedExhaustsRebroadcastBudget(t *testing.T) {
 	_, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: rejectedStatus,
-	})
+	}, true)
 	require.NoError(t, err)
 	testabilities.ThenDBState(t, activeStorage).
 		HasKnownTX(txID).
@@ -652,15 +682,15 @@ func TestExternalStatusRejectedExhaustsRebroadcastBudget(t *testing.T) {
 		WithStatus(wdk.ProvenTxStatusUnmined)
 
 	// when: the rebroadcast is rejected again with the budget exhausted:
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: rejectedStatus,
-	})
+	}, true)
 
 	// then: the tx fails terminally instead of looping:
 	require.NoError(t, err)
-	require.Len(t, results, 1)
-	require.Equal(t, wdk.ProvenTxStatusInvalid, results[0].Status)
+	require.Len(t, result.Synchronized, 1)
+	require.Equal(t, wdk.ProvenTxStatusInvalid, result.Synchronized[0].Status)
 	testabilities.ThenDBState(t, activeStorage).
 		HasKnownTX(txID).
 		WithStatus(wdk.ProvenTxStatusInvalid).
@@ -685,14 +715,15 @@ func TestExternalStatusUnknownTxIDIsNoOp(t *testing.T) {
 		GORM()
 
 	// when:
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   "27a53423aa3e5d5c46bf30be53a9998dd247daf758847f244f82d430be71de6e",
 		Status: minedStatus,
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
-	require.Empty(t, results)
+	require.False(t, result.Known)
+	require.Empty(t, result.Synchronized)
 }
 
 // An event for a transaction already in a terminal status is a no-op.
@@ -719,19 +750,23 @@ func TestExternalStatusTerminalStatusIsNoOp(t *testing.T) {
 		BlockHash:   externalEventBlockHash,
 		BlockHeight: externalEventBlockHeight,
 		MerklePath:  merklePath.Hex(),
-	})
+	}, true)
 	require.NoError(t, err)
 
 	// when: a late REJECTED event arrives for the completed tx:
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:         txID,
 		Status:       rejectedStatus,
 		CompetingTxs: []string{"27a53423aa3e5d5c46bf30be53a9998dd247daf758847f244f82d430be71de6e"},
-	})
+	}, true)
 
 	// then:
 	require.NoError(t, err)
-	require.Empty(t, results)
+	require.Empty(t, result.Synchronized)
+
+	// and: the tx is still reported as known, with its reference, so the raw event can be forwarded:
+	require.True(t, result.Known)
+	require.NotEmpty(t, result.Reference)
 
 	// and: the tx stays completed:
 	thenDBState := testabilities.ThenDBState(t, activeStorage)
@@ -776,7 +811,7 @@ func TestExternalStatusRejectedRacingCompletionLeavesCompletedTxUntouched(t *tes
 					BlockHash:   externalEventBlockHash,
 					BlockHeight: externalEventBlockHeight,
 					MerklePath:  merklePath.Hex(),
-				})
+				}, true)
 				require.NoError(t, minedErr)
 			}
 
@@ -797,17 +832,17 @@ func TestExternalStatusRejectedRacingCompletionLeavesCompletedTxUntouched(t *tes
 		})
 
 	// when: the REJECTED event (with double-spend evidence) finishes its verification:
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:         txID,
 		Status:       rejectedStatus,
 		ExtraInfo:    "double spend attempted",
 		CompetingTxs: []string{"27a53423aa3e5d5c46bf30be53a9998dd247daf758847f244f82d430be71de6e"},
-	})
+	}, true)
 
 	// then: the race actually happened and the rejection was swallowed without changes:
 	require.True(t, completedConcurrently)
 	require.NoError(t, err)
-	require.Empty(t, results)
+	require.Empty(t, result.Synchronized)
 
 	// and: the completed tx and its UTXO state are untouched:
 	thenDBState := testabilities.ThenDBState(t, activeStorage)
@@ -851,7 +886,7 @@ func TestExternalStatusRejectedWithoutEvidenceRacingCompletionLeavesCompletedTxU
 					BlockHash:   externalEventBlockHash,
 					BlockHeight: externalEventBlockHeight,
 					MerklePath:  merklePath.Hex(),
-				})
+				}, true)
 				require.NoError(t, minedErr)
 			}
 
@@ -872,15 +907,15 @@ func TestExternalStatusRejectedWithoutEvidenceRacingCompletionLeavesCompletedTxU
 		})
 
 	// when: the REJECTED event (without double-spend evidence) finishes its verification:
-	results, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
 		TxID:   txID,
 		Status: rejectedStatus,
-	})
+	}, true)
 
 	// then: the race actually happened and the rejection was swallowed without changes:
 	require.True(t, completedConcurrently)
 	require.NoError(t, err)
-	require.Empty(t, results)
+	require.Empty(t, result.Synchronized)
 
 	// and: the completed tx and its UTXO state are untouched:
 	thenDBState := testabilities.ThenDBState(t, activeStorage)

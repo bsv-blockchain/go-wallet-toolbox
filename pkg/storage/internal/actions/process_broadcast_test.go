@@ -12,6 +12,7 @@ import (
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/entity"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/logging"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/storage/internal/service"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 )
 
@@ -167,7 +168,7 @@ func TestBroadcastTxs_Claim(t *testing.T) {
 			scripts:      okScripts,
 		})
 
-		result, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release)
+		result, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release, false)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{ids[0], ids[2]}, fx.services.postedTxIDs)
@@ -186,7 +187,7 @@ func TestBroadcastTxs_Claim(t *testing.T) {
 			scripts:      okScripts,
 		})
 
-		result, err := fx.process.broadcastTxs(context.Background(), txIDsOf(a, b), false, fx.release)
+		result, err := fx.process.broadcastTxs(context.Background(), txIDsOf(a, b), false, fx.release, false)
 
 		require.NoError(t, err)
 		require.NotNil(t, result)
@@ -203,7 +204,7 @@ func TestBroadcastTxs_Claim(t *testing.T) {
 		ids := txIDsOf(child, parent)
 		fx := newBroadcastFixture(t, []*transaction.Transaction{parent, child}, broadcastFixtureOpts{scripts: okScripts})
 
-		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release)
+		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release, false)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{ids[1], ids[0]}, fx.services.postedTxIDs)
@@ -220,7 +221,7 @@ func TestBroadcastTxs_ReleaseStaysArmedUntilTheClaim(t *testing.T) {
 			scripts: stubScriptsVerifier{ok: true},
 		})
 
-		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release)
+		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release, false)
 
 		require.ErrorContains(t, err, "failed to build valid BEEF")
 		assert.True(t, fx.release.armed)
@@ -232,7 +233,7 @@ func TestBroadcastTxs_ReleaseStaysArmedUntilTheClaim(t *testing.T) {
 			scripts: stubScriptsVerifier{ok: false},
 		})
 
-		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release)
+		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release, false)
 
 		require.ErrorContains(t, err, "scripts validation failed")
 		assert.True(t, fx.release.armed)
@@ -245,7 +246,7 @@ func TestBroadcastTxs_ReleaseStaysArmedUntilTheClaim(t *testing.T) {
 			scripts:  stubScriptsVerifier{ok: true},
 		})
 
-		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release)
+		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release, false)
 
 		require.ErrorContains(t, err, "failed to claim txs for broadcast")
 		assert.False(t, fx.release.armed)
@@ -260,7 +261,7 @@ func TestBroadcastTxs_Post(t *testing.T) {
 	t.Run("claims, then counts the attempt, then posts", func(t *testing.T) {
 		fx := newBroadcastFixture(t, []*transaction.Transaction{a}, broadcastFixtureOpts{scripts: stubScriptsVerifier{ok: true}})
 
-		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release)
+		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release, false)
 
 		require.NoError(t, err)
 		assert.Equal(t, []string{"beef", "claim", "bump", "post"}, fx.rec.snapshot())
@@ -272,10 +273,80 @@ func TestBroadcastTxs_Post(t *testing.T) {
 			scripts: stubScriptsVerifier{ok: true},
 		})
 
-		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release)
+		_, err := fx.process.broadcastTxs(context.Background(), ids, false, fx.release, false)
 
 		require.ErrorContains(t, err, "failed to post BEEF")
 		assert.Equal(t, 1, fx.rec.count("bump"))
 		assert.False(t, fx.release.armed, "the transaction may already be on the network")
 	})
+}
+
+func (r *broadcastKnownTxRepo) QueueDelayedBroadcast(_ context.Context, id string) (wdk.ProvenTxReqStatus, error) {
+	return r.statuses[id], nil
+}
+
+func TestDelayedRetrySchedulesSendingTransaction(t *testing.T) {
+	for _, path := range []string{"foreground", "background"} {
+		t.Run(path, func(t *testing.T) {
+			tx := newBroadcastTx(1)
+			id := tx.TxID().String()
+			ids := []string{id}
+			f := newBroadcastFixture(t, []*transaction.Transaction{tx}, broadcastFixtureOpts{
+				scripts: stubScriptsVerifier{ok: true}, postErr: errors.New("post outcome unknown"),
+			})
+			f.knownTx.statuses[id] = wdk.ProvenTxStatusSending
+			queue := service.NewBackgroundBroadcaster(t.Context(), f.process.logger, f.process, nil, service.Sizing{})
+			t.Cleanup(func() { queue.Stop(context.Background()) })
+			f.process.backgroundBroadcaster = queue
+			retry := func() int {
+				t.Helper()
+				_, err := f.process.processDelayedTransactions(t.Context(), ids, f.knownTx.beef)
+				require.NoError(t, err)
+				depth, _ := queue.QueueStats()
+				return depth
+			}
+			f.services.onPost = func() { require.Zero(t, retry(), "retry while the post is active") }
+			var err error
+			if path == "background" {
+				_, err = f.process.BackgroundBroadcast(t.Context(), f.knownTx.beef, ids)
+			} else {
+				_, err = f.process.broadcastTxs(t.Context(), ids, false, f.release, false)
+			}
+			require.ErrorIs(t, err, f.services.postErr)
+			require.Equal(t, 1, f.rec.count("post"))
+			require.Equal(t, 1, retry(), "retry after the inconclusive post exits")
+		})
+	}
+}
+
+// A reorged transaction is waiting for a new proof, so a delayed sendWith must
+// not report it as failed.
+func TestDelayedSendWithResultStatus(t *testing.T) {
+	for _, tc := range []struct {
+		status wdk.ProvenTxReqStatus
+		want   wdk.SendWithResultStatus
+	}{
+		{wdk.ProvenTxStatusUnsent, wdk.SendWithResultStatusSending},
+		{wdk.ProvenTxStatusSending, wdk.SendWithResultStatusSending},
+		{wdk.ProvenTxStatusReorg, wdk.SendWithResultStatusSending},
+		{wdk.ProvenTxStatusUnmined, wdk.SendWithResultStatusUnproven},
+		{wdk.ProvenTxStatusInvalid, wdk.SendWithResultStatusFailed},
+		{wdk.ProvenTxStatusDoubleSpend, wdk.SendWithResultStatusFailed},
+	} {
+		t.Run(string(tc.status), func(t *testing.T) {
+			tx := newBroadcastTx(1)
+			id := tx.TxID().String()
+			f := newBroadcastFixture(t, []*transaction.Transaction{tx}, broadcastFixtureOpts{scripts: stubScriptsVerifier{ok: true}})
+			f.knownTx.statuses[id] = tc.status
+			queue := service.NewBackgroundBroadcaster(t.Context(), f.process.logger, f.process, nil, service.Sizing{})
+			t.Cleanup(func() { queue.Stop(context.Background()) })
+			f.process.backgroundBroadcaster = queue
+
+			results, err := f.process.processDelayedTransactions(t.Context(), []string{id}, f.knownTx.beef)
+
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			require.Equal(t, tc.want, results[0].Status)
+		})
+	}
 }

@@ -34,3 +34,20 @@ func (ut *UpdatedTx) GetLockingScriptBytes(vout uint32) ([]byte, error) {
 	}
 	return ut.Tx.Outputs[voutInt].LockingScript.Bytes(), nil
 }
+
+// ProcessActionStatuses returns the wallet and known transaction states persisted with the signed bytes.
+func ProcessActionStatuses(args *wdk.ProcessActionArgs) (txStatus wdk.TxStatus, reqStatus wdk.ProvenTxReqStatus) {
+	switch {
+	case args.IsNoSend:
+		reqStatus = wdk.ProvenTxStatusNoSend
+		txStatus = wdk.TxStatusNoSend
+	case args.IsDelayed:
+		reqStatus = wdk.ProvenTxStatusUnsent
+		txStatus = wdk.TxStatusUnprocessed
+	default:
+		reqStatus = wdk.ProvenTxStatusUnprocessed
+		txStatus = wdk.TxStatusUnprocessed
+	}
+
+	return txStatus, reqStatus
+}

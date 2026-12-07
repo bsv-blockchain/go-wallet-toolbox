@@ -47,6 +47,22 @@ const (
 // evidence that the broadcaster accepted/propagated the tx (advance unsent/
 // sending → unmined and activate UserUTXO rows). Without these mappings, live
 // Arcade streams leave utxo_status="" and funding fails with "not enough funds".
+// isExternalNetworkEvidenceStatus reports whether an external status shows the
+// network itself has the tx (it was seen on the network, or is being mined), as
+// opposed to a broadcaster merely having accepted it. Only evidence promotes a tx
+// that was requeued for rebroadcast back to 'unproven'; see repo.demoteToSending.
+func isExternalNetworkEvidenceStatus(status string) bool {
+	switch status {
+	case externalTxStatusSeenOnNetwork,
+		externalTxStatusSeenMultipleNodes,
+		externalTxStatusSeenOnMultipleNodes,
+		externalTxStatusStumpProcessing:
+		return true
+	default:
+		return false
+	}
+}
+
 func isExternalBroadcastedStatus(status string) bool {
 	switch status {
 	case externalTxStatusReceived,
@@ -86,17 +102,18 @@ const externalBroadcastStatusHistoryNote = "externalBroadcastStatus"
 //   - REJECTED / DOUBLE_SPEND_ATTEMPTED is re-verified through confirmDoubleSpends
 //     before any terminal failure, preserving the false-double-spend guarantees.
 //
-// Returns the synchronized statuses for any tx whose stored state changed.
-func (p *process) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent) (txStatuses []wdk.TxSynchronizedStatus, resultErr error) {
+// Returns Known=false for a transaction unknown to this storage. For a known
+// transaction it returns the synchronized statuses for any stored-state change, with
+// its reference and labels. For an event that changes nothing, the reference and labels
+// cost two more queries, so they are only looked up when resolveUnchanged is set (the
+// caller forwards every event). When the apply of an event for a known transaction
+// fails, nothing was changed: the error comes with a Known result without statuses, so
+// the caller can still forward the event.
+func (p *process) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent, resolveUnchanged bool) (result *wdk.ExternalTxStatusUpdateResult, resultErr error) {
 	ctx, span := tracing.StartTracing(ctx, "StorageActions-ProcessExternalTxStatusUpdate")
 	defer func() {
 		tracing.EndTracing(span, resultErr)
 	}()
-
-	logger := p.logger.With(
-		slog.String("txID", ev.TxID),
-		slog.String("externalStatus", ev.Status),
-	)
 
 	statuses, err := p.knownTxRepo.FindKnownTxStatuses(ctx, ev.TxID)
 	if err != nil {
@@ -105,9 +122,41 @@ func (p *process) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.Broa
 
 	current, known := statuses[ev.TxID]
 	if !known {
-		logger.DebugContext(ctx, "Ignoring external status event for a transaction unknown to this storage")
-		return nil, nil
+		p.logger.DebugContext(ctx, "Ignoring external status event for a transaction unknown to this storage",
+			slog.String("txID", ev.TxID),
+			slog.String("externalStatus", ev.Status),
+		)
+		return &wdk.ExternalTxStatusUpdateResult{Known: false}, nil
 	}
+
+	synchronized, err := p.applyExternalStatus(ctx, &ev, current)
+
+	result = &wdk.ExternalTxStatusUpdateResult{Known: true, Synchronized: synchronized}
+	switch {
+	case err != nil:
+		// Every apply branch has a single, atomic write and nothing after it can fail, so
+		// a failed apply changed nothing.
+		result.Synchronized = nil
+		if resolveUnchanged {
+			result.Reference, result.Labels = p.referenceAndLabels(ctx, ev.TxID)
+		}
+		return result, err
+	case len(synchronized) > 0:
+		// The apply branches already looked the reference and labels up.
+		result.Reference, result.Labels = synchronized[0].Reference, synchronized[0].Labels
+	case resolveUnchanged:
+		result.Reference, result.Labels = p.referenceAndLabels(ctx, ev.TxID)
+	}
+	return result, nil
+}
+
+// applyExternalStatus changes the stored state of a known transaction according to the
+// external status and returns the synchronized statuses for any change.
+func (p *process) applyExternalStatus(ctx context.Context, ev *wdk.BroadcastStatusEvent, current wdk.ProvenTxReqStatus) ([]wdk.TxSynchronizedStatus, error) {
+	logger := p.logger.With(
+		slog.String("txID", ev.TxID),
+		slog.String("externalStatus", ev.Status),
+	)
 
 	if isTerminalProvenTxStatus(current) {
 		logger.DebugContext(
@@ -119,11 +168,11 @@ func (p *process) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.Broa
 
 	switch {
 	case ev.Status == externalTxStatusMined || ev.Status == externalTxStatusImmutable:
-		return p.applyExternalMined(ctx, &ev)
+		return p.applyExternalMined(ctx, ev)
 	case isExternalBroadcastedStatus(ev.Status):
-		return p.advanceToBroadcastedFromExternalEvent(ctx, &ev, current)
+		return p.advanceToBroadcastedFromExternalEvent(ctx, ev, current, isExternalNetworkEvidenceStatus(ev.Status))
 	case isExternalRejectedStatus(ev.Status):
-		return p.applyExternalRejected(ctx, &ev, current)
+		return p.applyExternalRejected(ctx, ev, current)
 	default:
 		logger.WarnContext(ctx, "Ignoring external status event with an unsupported status")
 		return nil, nil
@@ -181,10 +230,7 @@ func (p *process) applyExternalMined(ctx context.Context, ev *wdk.BroadcastStatu
 	}
 	metrics.RecordProofApplied(ctx, metrics.ProofSourceSSE)
 
-	reference, labels, err := p.referenceAndLabelsForTxID(ctx, ev.TxID)
-	if err != nil {
-		return nil, err
-	}
+	reference, labels := p.referenceAndLabels(ctx, ev.TxID)
 
 	return []wdk.TxSynchronizedStatus{{
 		TxID:        ev.TxID,
@@ -279,7 +325,28 @@ func (p *process) merklePathFromServices(ctx context.Context, txID string) (*tra
 // to the same post-broadcast status broadcastTxs sets after a successful broadcast:
 // KnownTx -> unmined, Transaction -> unproven, spendable outputs get UTXOs.
 // Transactions already at or past that status are left untouched.
-func (p *process) advanceToBroadcastedFromExternalEvent(ctx context.Context, ev *wdk.BroadcastStatusEvent, current wdk.ProvenTxReqStatus) ([]wdk.TxSynchronizedStatus, error) {
+//
+// A tx that was requeued for rebroadcast is different: without networkEvidence it
+// advances to unmined but its Transaction and change stay 'sending'. When evidence
+// arrives for one that is already back in flight (unmined after a rebroadcast), it is
+// promoted to 'unproven' here.
+func (p *process) advanceToBroadcastedFromExternalEvent(ctx context.Context, ev *wdk.BroadcastStatusEvent, current wdk.ProvenTxReqStatus, networkEvidence bool) ([]wdk.TxSynchronizedStatus, error) {
+	if networkEvidence && current == wdk.ProvenTxStatusUnmined {
+		notes := []history.Builder{externalStatusNote(ev).WithNewStatus(string(wdk.ProvenTxStatusUnmined))}
+		promoted, err := p.knownTxRepo.PromoteRequeuedTxOnNetworkEvidence(ctx, ev.TxID, notes)
+		if err != nil {
+			return nil, fmt.Errorf("failed to promote requeued tx %s on network evidence: %w", ev.TxID, err)
+		}
+		if promoted {
+			p.logger.InfoContext(
+				ctx, "Requeued transaction seen on the network - its change is spendable again",
+				slog.String("txID", ev.TxID),
+				slog.String("externalStatus", ev.Status),
+			)
+		}
+		return nil, nil
+	}
+
 	if current != wdk.ProvenTxStatusUnsent && current != wdk.ProvenTxStatusSending {
 		p.logger.DebugContext(
 			ctx, "External status event does not advance the transaction - leaving the stored status untouched",
@@ -291,7 +358,7 @@ func (p *process) advanceToBroadcastedFromExternalEvent(ctx context.Context, ev 
 	}
 
 	notes := []history.Builder{externalStatusNote(ev).WithNewStatus(string(wdk.ProvenTxStatusUnmined))}
-	applied, err := p.knownTxRepo.AdvanceKnownTxToBroadcasted(ctx, ev.TxID, wdk.ProvenTxReqBeyondBroadcastStageStatuses, notes)
+	applied, err := p.knownTxRepo.AdvanceKnownTxToBroadcasted(ctx, ev.TxID, wdk.ProvenTxReqBeyondBroadcastStageStatuses, notes, networkEvidence)
 	if err != nil {
 		return nil, fmt.Errorf("failed to advance tx %s to the post-broadcast state: %w", ev.TxID, err)
 	}
@@ -304,10 +371,7 @@ func (p *process) advanceToBroadcastedFromExternalEvent(ctx context.Context, ev 
 		return nil, nil
 	}
 
-	reference, labels, err := p.referenceAndLabelsForTxID(ctx, ev.TxID)
-	if err != nil {
-		return nil, err
-	}
+	reference, labels := p.referenceAndLabels(ctx, ev.TxID)
 
 	return []wdk.TxSynchronizedStatus{{
 		TxID:      ev.TxID,
@@ -331,7 +395,8 @@ func (p *process) applyExternalRejected(ctx context.Context, ev *wdk.BroadcastSt
 	switch verdict.Status {
 	case wdk.AggregatedPostedTxIDSuccess:
 		// False positive - the network knows the tx; make sure it's recorded as broadcast.
-		return p.advanceToBroadcastedFromExternalEvent(ctx, ev, current)
+		// The re-check found it on the network, which is evidence.
+		return p.advanceToBroadcastedFromExternalEvent(ctx, ev, current, true)
 	case wdk.AggregatedPostedTxIDServiceError:
 		return p.requeueExternallyRejectedTx(ctx, ev, verdict, current)
 	case wdk.AggregatedPostedTxIDDoubleSpend:
@@ -391,10 +456,7 @@ func (p *process) requeueExternallyRejectedTx(ctx context.Context, ev *wdk.Broad
 		slog.String("newStatus", string(newStatus)),
 	)
 
-	reference, labels, err := p.referenceAndLabelsForTxID(ctx, ev.TxID)
-	if err != nil {
-		return nil, err
-	}
+	reference, labels := p.referenceAndLabels(ctx, ev.TxID)
 
 	return []wdk.TxSynchronizedStatus{{
 		TxID:      ev.TxID,
@@ -428,10 +490,7 @@ func (p *process) failExternallyRejectedTx(ctx context.Context, ev *wdk.Broadcas
 		return nil, nil
 	}
 
-	reference, labels, err := p.referenceAndLabelsForTxID(ctx, ev.TxID)
-	if err != nil {
-		return nil, err
-	}
+	reference, labels := p.referenceAndLabels(ctx, ev.TxID)
 
 	return []wdk.TxSynchronizedStatus{{
 		TxID:      ev.TxID,
@@ -494,18 +553,25 @@ func externalStatusNote(ev *wdk.BroadcastStatusEvent) history.Builder {
 	return note
 }
 
-// referenceAndLabelsForTxID looks up the user-facing reference and labels for a txID, used
-// to build the TxSynchronizedStatus results (same shape as synchronizeTxStatuses).
-func (p *process) referenceAndLabelsForTxID(ctx context.Context, txID string) (string, []string, error) {
+// referenceAndLabels looks up the user-facing reference and labels for a txID, used to
+// build the published statuses (same shape as synchronizeTxStatuses). They only decorate
+// the status, so a failed lookup is logged and the status goes out without them. Failing
+// the call instead would lose a change that is already applied: the status would then be
+// published by neither the stream nor the POST path (whose late result is skipped).
+func (p *process) referenceAndLabels(ctx context.Context, txID string) (string, []string) {
 	references, err := p.txRepo.FindReferencesByTxIDs(ctx, []string{txID})
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to find references for txID %s: %w", txID, err)
+		p.logger.WarnContext(ctx, "Failed to look up the reference of an externally updated tx - publishing without it",
+			slog.String("txID", txID), slog.Any("error", err))
+		return "", nil
 	}
 
 	labels, err := p.txRepo.GetLabelsForTxIDs(ctx, []string{txID})
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to find labels for txID %s: %w", txID, err)
+		p.logger.WarnContext(ctx, "Failed to look up the labels of an externally updated tx - publishing without them",
+			slog.String("txID", txID), slog.Any("error", err))
+		return references[txID], nil
 	}
 
-	return references[txID], labels[txID], nil
+	return references[txID], labels[txID]
 }
