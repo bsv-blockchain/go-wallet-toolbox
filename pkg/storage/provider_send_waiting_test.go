@@ -389,7 +389,12 @@ func TestSendWaitingTransactions_ResultSkippedAfterStreamAdvancedTx(t *testing.T
 	}, true)
 	require.NoError(t, err)
 	given.Provider().ARC().ReleaseBroadcasting()
-	sent := <-done
+	var sent sendResult
+	select {
+	case sent = <-done:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "timed out waiting for SendWaitingTransactions to return")
+	}
 
 	// then: the stream reports "broadcasted"...
 	require.Len(t, streamResult.Synchronized, 1)
