@@ -15,62 +15,54 @@ type basketKey struct {
 	name   string
 }
 
+// VerifiedBaskets lists the output baskets a transaction ran the guarded basket INSERT for, so
+// each of them exists once that transaction has committed. Hand it to RememberBaskets only after
+// the commit.
+type VerifiedBaskets []basketKey
+
 // basketRegistry remembers output baskets known to exist as COMMITTED rows, so the per-action
 // "INSERT ... ON CONFLICT DO NOTHING" can be skipped. It is owned by one repository set (one
 // database), never shared between databases, and is safe for concurrent use.
 //
-// A basket is recorded only when the guarded INSERT affected no row: the row was already there and,
-// because the engines make a conflicting INSERT wait for an in-flight inserter to commit or roll
-// back, it was committed. A basket this very transaction inserted is never recorded, so a rollback
-// cannot leave a phantom entry (see TestCachedBasketMaker_*).
+// A basket is recorded only after the transaction that ran its guarded INSERT has committed, so a
+// rolled-back transaction can never leave a phantom entry, however long it stayed open.
 type basketRegistry struct {
 	mu      sync.RWMutex
 	entries map[basketKey]time.Time // key -> expiry
-	// inserted records, per basket, the connection (transaction) that inserted the row most
-	// recently, so a second call in that same transaction does not mistake its own uncommitted
-	// row for a committed one. Entries older than the TTL are dropped.
-	inserted map[basketKey]insertedBy
-	now      func() time.Time
-	ttl      time.Duration
+	// nextSweep is when remember next drops expired entries, so the sweep runs at most once per
+	// TTL and the map holds no more than the baskets remembered in roughly the last two TTLs.
+	nextSweep time.Time
+	now       func() time.Time
+	ttl       time.Duration
 }
 
 func newBasketRegistry() *basketRegistry {
 	return &basketRegistry{
-		entries:  make(map[basketKey]time.Time),
-		inserted: make(map[basketKey]insertedBy),
-		now:      time.Now,
-		ttl:      basketRegistryTTL,
+		entries: make(map[basketKey]time.Time),
+		now:     time.Now,
+		ttl:     basketRegistryTTL,
 	}
 }
 
-type insertedBy struct {
-	conn any
-	at   time.Time
-}
-
-// noteInserted records that the transaction behind conn inserted the basket row.
-func (r *basketRegistry) noteInserted(userID int, name string, conn any) {
-	now := r.now()
-	r.mu.Lock()
-	for k, v := range r.inserted {
-		if now.Sub(v.at) > r.ttl {
-			delete(r.inserted, k)
-		}
-	}
-	r.inserted[basketKey{userID, name}] = insertedBy{conn: conn, at: now}
-	r.mu.Unlock()
-}
-
-// rememberCommitted records the basket as existing, unless the row may be the uncommitted insert
-// of the transaction behind conn itself.
-func (r *basketRegistry) rememberCommitted(userID int, name string, conn any) {
-	key := basketKey{userID, name}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if ins, ok := r.inserted[key]; ok && ins.conn == conn && r.now().Sub(ins.at) <= r.ttl {
+// remember records baskets whose guarded INSERT ran in a transaction that has since committed.
+func (r *basketRegistry) remember(baskets VerifiedBaskets) {
+	if len(baskets) == 0 {
 		return
 	}
-	r.entries[key] = r.now().Add(r.ttl)
+	now := r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !now.Before(r.nextSweep) {
+		for k, expiry := range r.entries {
+			if !now.Before(expiry) {
+				delete(r.entries, k)
+			}
+		}
+		r.nextSweep = now.Add(r.ttl)
+	}
+	for _, k := range baskets {
+		r.entries[k] = now.Add(r.ttl)
+	}
 }
 
 func (r *basketRegistry) known(userID int, name string) bool {
@@ -85,7 +77,6 @@ func (r *basketRegistry) known(userID int, name string) bool {
 func (r *basketRegistry) forget(userID int, name string) {
 	r.mu.Lock()
 	delete(r.entries, basketKey{userID, name})
-	delete(r.inserted, basketKey{userID, name})
 	r.mu.Unlock()
 }
 
@@ -95,11 +86,6 @@ func (r *basketRegistry) forgetUser(userID int) {
 	for k := range r.entries {
 		if k.userID == userID {
 			delete(r.entries, k)
-		}
-	}
-	for k := range r.inserted {
-		if k.userID == userID {
-			delete(r.inserted, k)
 		}
 	}
 	r.mu.Unlock()

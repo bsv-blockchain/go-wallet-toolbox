@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -87,8 +88,8 @@ func TestBasketCache_SkipsInsertAfterBasketIsKnownCommitted(t *testing.T) {
 		counts = append(counts, f.inserts.Load()-base)
 	}
 
-	// 1st call inserts the row, 2nd finds it (0 rows) and remembers it, the rest skip the statement.
-	assert.Equal(t, []int64{1, 2, 2, 2, 2}, counts)
+	// 1st call inserts the row and, once committed, remembers it; the rest skip the statement.
+	assert.Equal(t, []int64{1, 1, 1, 1, 1}, counts)
 	assert.True(t, f.basketExists(user.ID))
 }
 
@@ -120,20 +121,52 @@ func TestBasketCache_RolledBackInsertIsNotRemembered(t *testing.T) {
 	user, err := f.repos.CreateUser(ctx, "basket-cache-user", "s", wdk.DefaultBasketConfiguration())
 	require.NoError(t, err)
 
-	// Two creations in ONE outer transaction: the first inserts the basket, the second sees its
-	// own uncommitted row (0 rows). Neither may be remembered, because the transaction rolls back.
+	clock := time.Now()
+	repo.SetBasketClockForTest(f.repos.Transactions, func() time.Time { return clock })
+
+	// Two creations in ONE outer transaction that stays open longer than the registry TTL: the
+	// first inserts the basket, the second sees its own uncommitted row (0 rows). Neither may be
+	// remembered, because the transaction rolls back.
 	errRollback := assert.AnError
 	err = f.db.Transaction(func(tx *gorm.DB) error {
-		require.NoError(t, f.repos.CreateTransactionInTx(ctx, tx, f.newTx(user.ID)))
-		require.NoError(t, f.repos.CreateTransactionInTx(ctx, tx, f.newTx(user.ID)))
+		_, txErr := f.repos.CreateTransactionInTx(ctx, tx, f.newTx(user.ID))
+		require.NoError(t, txErr)
+		clock = clock.Add(time.Minute)
+		_, txErr = f.repos.CreateTransactionInTx(ctx, tx, f.newTx(user.ID))
+		require.NoError(t, txErr)
 		return errRollback
 	})
 	require.ErrorIs(t, err, errRollback)
 	require.False(t, f.basketExists(user.ID), "rollback removed the basket")
 
+	assert.Zero(t, repo.BasketRegistrySizeForTest(f.repos.Transactions))
+
 	// the next call must insert the basket again instead of trusting a phantom entry
+	before := f.inserts.Load()
 	require.NoError(t, f.repos.CreateTransaction(ctx, f.newTx(user.ID)))
+	assert.Equal(t, before+1, f.inserts.Load())
 	assert.True(t, f.basketExists(user.ID))
+}
+
+func TestBasketCache_ExpiredEntriesAreDropped(t *testing.T) {
+	f := newBasketFixture(t)
+	ctx := t.Context()
+	clock := time.Now()
+	repo.SetBasketClockForTest(f.repos.Transactions, func() time.Time { return clock })
+
+	users := make([]int, 3)
+	for i := range users {
+		user, err := f.repos.CreateUser(ctx, fmt.Sprintf("basket-cache-user-%d", i), "s", wdk.DefaultBasketConfiguration())
+		require.NoError(t, err)
+		users[i] = user.ID
+		require.NoError(t, f.repos.CreateTransaction(ctx, f.newTx(user.ID)))
+	}
+	require.Equal(t, 3, repo.BasketRegistrySizeForTest(f.repos.Transactions))
+
+	// past the TTL the next remember sweeps the expired entries, keeping only its own
+	clock = clock.Add(time.Minute)
+	require.NoError(t, f.repos.CreateTransaction(ctx, f.newTx(users[0])))
+	assert.Equal(t, 1, repo.BasketRegistrySizeForTest(f.repos.Transactions))
 }
 
 func TestBasketCache_IsPerUser(t *testing.T) {

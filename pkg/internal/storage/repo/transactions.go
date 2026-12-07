@@ -81,6 +81,12 @@ func (txs *Transactions) ForgetUserBaskets(userID int) {
 	txs.baskets.forgetUser(userID)
 }
 
+// RememberBaskets records the baskets returned by CreateTransactionInTx or CreateTransactionsInTx
+// as existing, so later actions skip their INSERT. Call it only after the transaction committed.
+func (txs *Transactions) RememberBaskets(baskets VerifiedBaskets) {
+	txs.baskets.remember(baskets)
+}
+
 func (txs *Transactions) CreateTransaction(ctx context.Context, newTx *entity.NewTx) error {
 	var err error
 	ctx, span := tracing.StartTracing(ctx, "Repository-Transaction-CreateTransaction")
@@ -88,29 +94,34 @@ func (txs *Transactions) CreateTransaction(ctx context.Context, newTx *entity.Ne
 		tracing.EndTracing(span, err)
 	}()
 
+	var verified VerifiedBaskets
 	err = runInTransaction(ctx, txs.db, txs.retry, func(tx *gorm.DB) error {
-		return txs.createTransactionInTx(tx, newTx)
+		var txErr error
+		verified, txErr = txs.createTransactionInTx(tx, newTx)
+		return txErr
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create transaction: %w", err)
 	}
+	txs.baskets.remember(verified)
 	return nil
 }
 
 // CreateTransactionInTx creates a new transaction record using an externally-managed DB transaction.
 // Use this when Fund and CreateTransaction must share a single DB transaction (e.g. SELECT FOR UPDATE).
-func (txs *Transactions) CreateTransactionInTx(ctx context.Context, tx *gorm.DB, newTx *entity.NewTx) error {
+// Pass the returned baskets to RememberBaskets once tx has committed.
+func (txs *Transactions) CreateTransactionInTx(ctx context.Context, tx *gorm.DB, newTx *entity.NewTx) (VerifiedBaskets, error) {
 	var err error
 	ctx, span := tracing.StartTracing(ctx, "Repository-Transaction-CreateTransactionInTx")
 	defer func() {
 		tracing.EndTracing(span, err)
 	}()
 
-	err = txs.createTransactionInTx(tx.WithContext(ctx), newTx)
+	verified, err := txs.createTransactionInTx(tx.WithContext(ctx), newTx)
 	if err != nil {
-		return fmt.Errorf("failed to create transaction in tx: %w", err)
+		return nil, fmt.Errorf("failed to create transaction in tx: %w", err)
 	}
-	return nil
+	return verified, nil
 }
 
 // CreateTransactions creates many transactions, with their outputs, labels and change UTXOs, in
@@ -126,12 +137,16 @@ func (txs *Transactions) CreateTransactions(ctx context.Context, newTxs []*entit
 		return nil
 	}
 
+	var verified VerifiedBaskets
 	err = runInTransaction(ctx, txs.db, txs.retry, func(tx *gorm.DB) error {
-		return txs.createTransactionsInTx(tx, newTxs)
+		var txErr error
+		verified, txErr = txs.createTransactionsInTx(tx, newTxs)
+		return txErr
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create transactions: %w", err)
 	}
+	txs.baskets.remember(verified)
 
 	return nil
 }
@@ -139,85 +154,92 @@ func (txs *Transactions) CreateTransactions(ctx context.Context, newTxs []*entit
 // CreateTransactionsInTx is CreateTransactions inside an externally-managed DB transaction (see
 // CreateTransactionInTx). With InsertBatchSize > 0 (see defs.Database) the transaction rows, and
 // the outputs and change UTXOs hanging off them, are inserted with multi-row statements; with the
-// default of 0 each transaction is inserted on its own, as CreateTransactionInTx does.
-func (txs *Transactions) CreateTransactionsInTx(ctx context.Context, tx *gorm.DB, newTxs []*entity.NewTx) error {
+// default of 0 each transaction is inserted on its own, as CreateTransactionInTx does. Pass the
+// returned baskets to RememberBaskets once tx has committed.
+func (txs *Transactions) CreateTransactionsInTx(ctx context.Context, tx *gorm.DB, newTxs []*entity.NewTx) (VerifiedBaskets, error) {
 	var err error
 	ctx, span := tracing.StartTracing(ctx, "Repository-Transaction-CreateTransactionsInTx")
 	defer func() {
 		tracing.EndTracing(span, err)
 	}()
 
-	err = txs.createTransactionsInTx(tx.WithContext(ctx), newTxs)
+	verified, err := txs.createTransactionsInTx(tx.WithContext(ctx), newTxs)
 	if err != nil {
-		return fmt.Errorf("failed to create transactions in tx: %w", err)
+		return nil, fmt.Errorf("failed to create transactions in tx: %w", err)
 	}
 
-	return nil
+	return verified, nil
 }
 
-func (txs *Transactions) createTransactionsInTx(tx *gorm.DB, newTxs []*entity.NewTx) error {
+func (txs *Transactions) createTransactionsInTx(tx *gorm.DB, newTxs []*entity.NewTx) (VerifiedBaskets, error) {
+	var verified VerifiedBaskets
 	if InsertBatchSize(tx) <= 0 {
 		for _, newTx := range newTxs {
-			if err := txs.createTransactionInTx(tx, newTx); err != nil {
-				return err
+			v, err := txs.createTransactionInTx(tx, newTx)
+			if err != nil {
+				return nil, err
 			}
+			verified = append(verified, v...)
 		}
 
-		return nil
+		return verified, nil
 	}
 
 	modelsToCreate := make([]*models.Transaction, len(newTxs))
 	for i, newTx := range newTxs {
 		model, err := txs.toTransactionModel(newTx)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if err = txs.connectOutputsWithBaskets(tx, newTx, model); err != nil {
-			return fmt.Errorf("failed to connect outputs with baskets: %w", err)
+		v, err := txs.connectOutputsWithBaskets(tx, newTx, model)
+		if err != nil {
+			return nil, fmt.Errorf("failed to connect outputs with baskets: %w", err)
 		}
+		verified = append(verified, v...)
 		modelsToCreate[i] = model
 	}
 
 	if err := createRows(withStableNow(tx), modelsToCreate); err != nil {
-		return fmt.Errorf("failed to create new transaction models: %w", err)
+		return nil, fmt.Errorf("failed to create new transaction models: %w", err)
 	}
 
 	for i, newTx := range newTxs {
 		modelID := modelsToCreate[i].ID
 		if err := txs.reserveUTXOs(tx, modelID, newTx.UserID, newTx.ReservedOutputIDs); err != nil {
-			return err
+			return nil, err
 		}
 		if err := txs.markReservedOutputsAsNotSpendable(tx, modelID, newTx.UserID, newTx.SpentOutputIDs); err != nil {
-			return fmt.Errorf("failed to mark reserved outputs as not spendable: %w", err)
+			return nil, fmt.Errorf("failed to mark reserved outputs as not spendable: %w", err)
 		}
 	}
 
-	return nil
+	return verified, nil
 }
 
-func (txs *Transactions) createTransactionInTx(tx *gorm.DB, newTx *entity.NewTx) error {
+func (txs *Transactions) createTransactionInTx(tx *gorm.DB, newTx *entity.NewTx) (VerifiedBaskets, error) {
 	model, err := txs.toTransactionModel(newTx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	if err = txs.connectOutputsWithBaskets(tx, newTx, model); err != nil {
-		return fmt.Errorf("failed to connect outputs with baskets: %w", err)
+	verified, err := txs.connectOutputsWithBaskets(tx, newTx, model)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect outputs with baskets: %w", err)
 	}
 
 	if err = withStableNow(tx).Create(model).Error; err != nil {
-		return fmt.Errorf("failed to create new transaction model: %w", err)
+		return nil, fmt.Errorf("failed to create new transaction model: %w", err)
 	}
 
 	if err = txs.reserveUTXOs(tx, model.ID, newTx.UserID, newTx.ReservedOutputIDs); err != nil {
-		return err
+		return nil, err
 	}
 
 	if err = txs.markReservedOutputsAsNotSpendable(tx, model.ID, newTx.UserID, newTx.SpentOutputIDs); err != nil {
-		return fmt.Errorf("failed to mark reserved outputs as not spendable: %w", err)
+		return nil, fmt.Errorf("failed to mark reserved outputs as not spendable: %w", err)
 	}
 
-	return nil
+	return verified, nil
 }
 
 // reserveUTXOs atomically reserves UTXOs for a transaction with a guard to detect concurrent reservation.
@@ -280,7 +302,7 @@ func (txs *Transactions) toTransactionModel(newTx *entity.NewTx) (*models.Transa
 	return model, nil
 }
 
-func (txs *Transactions) connectOutputsWithBaskets(tx *gorm.DB, newTx *entity.NewTx, model *models.Transaction) error {
+func (txs *Transactions) connectOutputsWithBaskets(tx *gorm.DB, newTx *entity.NewTx, model *models.Transaction) (VerifiedBaskets, error) {
 	basketMaker := newCachedBasketMaker(tx, newTx.UserID, txs.baskets)
 	for _, out := range model.Outputs {
 		if out.BasketName == nil || *out.BasketName == "" {
@@ -288,14 +310,14 @@ func (txs *Transactions) connectOutputsWithBaskets(tx *gorm.DB, newTx *entity.Ne
 		}
 		err := basketMaker.createIfNotExist(tx, *out.BasketName, wdk.NonChangeBasketConfiguration.NumberOfDesiredUTXOs, wdk.NonChangeBasketConfiguration.MinimumDesiredUTXOValue)
 		if err != nil {
-			return fmt.Errorf("failed to find or create output basket: %w", err)
+			return nil, fmt.Errorf("failed to find or create output basket: %w", err)
 		}
 
 		if out.UserUTXO != nil {
 			out.UserUTXO.BasketName = *out.BasketName
 		}
 	}
-	return nil
+	return basketMaker.verified, nil
 }
 
 func (txs *Transactions) makeNewOutput(userID int, output *entity.NewOutput, utxoStatus wdk.UTXOStatus) (*models.Output, error) {
