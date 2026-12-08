@@ -3,8 +3,8 @@ module github.com/bsv-blockchain/certifier-server-example
 go 1.27.4
 
 require (
-	github.com/bsv-blockchain/go-sdk v1.7.9
-	github.com/bsv-blockchain/go-wallet-toolbox v0.192.1
+	github.com/bsv-blockchain/go-sdk v1.7.10
+	github.com/bsv-blockchain/go-wallet-toolbox v0.192.3
 	github.com/go-softwarelab/common v1.8.0
 	gopkg.in/yaml.v3 v3.0.1
 )
@@ -38,7 +38,7 @@ require (
 	github.com/bitcoin-sv/bdk/module/gobdk v1.4.0 // indirect
 	github.com/bsv-blockchain/aerospike-client-go/v8 v8.7.1-bsv6 // indirect
 	github.com/bsv-blockchain/go-batcher/v2 v2.1.2 // indirect
-	github.com/bsv-blockchain/go-bsv-middleware v0.16.5 // indirect
+	github.com/bsv-blockchain/go-bsv-middleware v0.16.7 // indirect
 	github.com/bsv-blockchain/go-bt/v2 v2.7.6 // indirect
 	github.com/bsv-blockchain/go-chaincfg v1.7.1 // indirect
 	github.com/bsv-blockchain/go-chaintracks v1.4.9 // indirect
@@ -194,7 +194,7 @@ require (
 	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/quic-go/quic-go v0.64.1 // indirect
 	github.com/quic-go/webtransport-go v0.13.0 // indirect
-	github.com/redis/go-redis/v9 v9.24.0 // indirect
+	github.com/redis/go-redis/v9 v9.24.1 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/robfig/cron/v3 v3.0.1 // indirect
 	github.com/rs/zerolog v1.35.1 // indirect
