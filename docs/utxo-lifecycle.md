@@ -133,6 +133,7 @@ stateDiagram-v2
     leftAsIs --> released : unprocessed action (immediate), fail_abandoned after 5 min
     leftAsIs --> broadcast : unsent action (delayed), send_waiting posts it
     disarmed --> broadcast : storage queues or posts the tx
+    disarmed --> released : immediate claim fails, fail_abandoned after 5 min
     released --> [*]
     broadcast --> [*]
 ```
@@ -169,6 +170,11 @@ released by neither. The action then stays `unsigned` and `fail_abandoned` abort
     `unprocessed` with KnownTx `unprocessed`. `send_waiting` selects only `unsent` and
     `sending`, so it never posts the action; `fail_abandoned` aborts it after 5 minutes and
     restores its inputs.
+- **Immediate claim failure.** Immediate `ProcessAction` disarms before
+  `ClaimKnownTxsForBroadcast`. If the claim itself fails (a database error, or the request
+  context cancelled), nothing releases the action and nothing posts it: it stays transaction
+  and KnownTx `unprocessed`, and `fail_abandoned` aborts it after 5 minutes and restores its
+  inputs.
 - **Abort refuses posted transactions.** `AbortAction` rejects any action with broadcast
   evidence (`was_broadcast` or a recorded attempt), so a release can never free inputs of
   a transaction that may already be on the network.
