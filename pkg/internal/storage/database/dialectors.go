@@ -54,9 +54,11 @@ func sqliteDialector(cfg defs.Database) gorm.Dialector {
 // BEGIN, where _busy_timeout does apply. Trade-off: explicit read-only
 // transactions also take the write lock at BEGIN and queue behind writers
 // (bounded by _busy_timeout). An explicit _txlock=deferred|exclusive wins.
-// This matters because gorm's sqlite dialector passes the DSN to sql.Open
-// unmodified (gorm.io/driver/sqlite Dialector.Initialize), and mattn/go-sqlite3
-// parses driver params (_journal_mode, _busy_timeout, ...) from the query
+//
+// Appending these params to the DSN works because gorm's sqlite dialector
+// passes the DSN to sql.Open unmodified (gorm.io/driver/sqlite
+// Dialector.Initialize), and mattn/go-sqlite3 parses driver params
+// (_journal_mode, _busy_timeout, _txlock, ...) from the query
 // string after '?' regardless of whether the DSN carries a "file:" prefix —
 // see (*SQLiteDriver).Open in github.com/mattn/go-sqlite3, which splits dsn on
 // the first '?', runs url.ParseQuery on the remainder, and — only for DSNs
