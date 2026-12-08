@@ -381,8 +381,8 @@ One further difference is not yet tracked as an issue:
   collections with a nil error, which a caller cannot distinguish from a genuine empty
   result. `SetActive` and `ProcessSyncChunk` return not-implemented errors.
 
-Conformance vectors here are vendored: ten of the twenty-eight BRC-100 vector files,
-pinned by `conformance/SOURCE`. The remaining eighteen are not exercised against this
+Conformance vectors here are vendored: nine of the twenty-eight BRC-100 vector files,
+pinned by `conformance/SOURCE`. The remaining nineteen are not exercised against this
 implementation.
 
 ### See also
