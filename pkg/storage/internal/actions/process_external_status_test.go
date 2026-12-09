@@ -24,6 +24,10 @@ func (r *extStatusKnownTxRepo) FindKnownTxStatuses(_ context.Context, txIDs ...s
 	return map[string]wdk.ProvenTxReqStatus{txIDs[0]: r.status}, nil
 }
 
+func (r *extStatusKnownTxRepo) UpdateBroadcasterStatus(context.Context, string, wdk.StandardizedTxStatus) error {
+	return nil
+}
+
 func (r *extStatusKnownTxRepo) AdvanceKnownTxToBroadcasted(_ context.Context, _ string, _ []wdk.ProvenTxReqStatus, _ []history.Builder, _ bool) (bool, error) {
 	return true, nil
 }

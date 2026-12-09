@@ -19,30 +19,6 @@ import (
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 )
 
-// Broadcaster lifecycle statuses pushed by external event streams (Arcade SSE).
-// Names follow github.com/bsv-blockchain/arcade models.Status / docs/sse.md.
-//
-// MINED and IMMUTABLE frames may include merklePath (BRC-74 BUMP hex) plus
-// blockHash/blockHeight so storage can complete the tx without polling. Catchup
-// may omit merklePath — resolveExternalMerklePath falls back to services.
-const (
-	externalTxStatusReceived            = "RECEIVED"
-	externalTxStatusSentToNetwork       = "SENT_TO_NETWORK"
-	externalTxStatusAcceptedByNetwork   = "ACCEPTED_BY_NETWORK"
-	externalTxStatusSeenOnNetwork       = "SEEN_ON_NETWORK"
-	externalTxStatusSeenMultipleNodes   = "SEEN_MULTIPLE_NODES"    // canonical Arcade name
-	externalTxStatusSeenOnMultipleNodes = "SEEN_ON_MULTIPLE_NODES" // legacy docs alias
-	externalTxStatusStumpProcessing     = "STUMP_PROCESSING"
-	// ARC-only intermediates that some hosts still emit.
-	externalTxStatusAnnouncedToNetwork = "ANNOUNCED_TO_NETWORK"
-	externalTxStatusStored             = "STORED"
-	externalTxStatusMined              = "MINED"
-	externalTxStatusImmutable          = "IMMUTABLE"
-	externalTxStatusRejected           = "REJECTED"
-	externalTxStatusDoubleSpend        = "DOUBLE_SPEND_ATTEMPTED"
-	// PENDING_RETRY / UNKNOWN are intentionally not advanced (no network proof).
-)
-
 // isExternalBroadcastedStatus reports whether an external status is enough
 // evidence that the broadcaster accepted/propagated the tx (advance unsent/
 // sending → unmined and activate UserUTXO rows). Without these mappings, live
@@ -53,10 +29,10 @@ const (
 // that was requeued for rebroadcast back to 'unproven'; see repo.demoteToSending.
 func isExternalNetworkEvidenceStatus(status string) bool {
 	switch status {
-	case externalTxStatusSeenOnNetwork,
-		externalTxStatusSeenMultipleNodes,
-		externalTxStatusSeenOnMultipleNodes,
-		externalTxStatusStumpProcessing:
+	case wdk.BroadcasterStatusSeenOnNetwork,
+		wdk.BroadcasterStatusSeenMultipleNodes,
+		wdk.BroadcasterStatusSeenOnMultipleNodes,
+		wdk.BroadcasterStatusStumpProcessing:
 		return true
 	default:
 		return false
@@ -65,15 +41,15 @@ func isExternalNetworkEvidenceStatus(status string) bool {
 
 func isExternalBroadcastedStatus(status string) bool {
 	switch status {
-	case externalTxStatusReceived,
-		externalTxStatusSentToNetwork,
-		externalTxStatusAcceptedByNetwork,
-		externalTxStatusSeenOnNetwork,
-		externalTxStatusSeenMultipleNodes,
-		externalTxStatusSeenOnMultipleNodes,
-		externalTxStatusStumpProcessing,
-		externalTxStatusAnnouncedToNetwork,
-		externalTxStatusStored:
+	case wdk.BroadcasterStatusReceived,
+		wdk.BroadcasterStatusSentToNetwork,
+		wdk.BroadcasterStatusAcceptedByNetwork,
+		wdk.BroadcasterStatusSeenOnNetwork,
+		wdk.BroadcasterStatusSeenMultipleNodes,
+		wdk.BroadcasterStatusSeenOnMultipleNodes,
+		wdk.BroadcasterStatusStumpProcessing,
+		wdk.BroadcasterStatusAnnouncedToNetwork,
+		wdk.BroadcasterStatusStored:
 		return true
 	default:
 		return false
@@ -83,7 +59,7 @@ func isExternalBroadcastedStatus(status string) bool {
 // isExternalRejectedStatus reports terminal-ish rejection signals that need
 // network re-check before failing the wallet tx.
 func isExternalRejectedStatus(status string) bool {
-	return status == externalTxStatusRejected || status == externalTxStatusDoubleSpend
+	return status == wdk.BroadcasterStatusRejected || status == wdk.BroadcasterStatusDoubleSpendAttempted
 }
 
 // externalBroadcastStatusHistoryNote is the "what" of the TxNote recorded for external status events.
@@ -101,6 +77,9 @@ const externalBroadcastStatusHistoryNote = "externalBroadcastStatus"
 //     status broadcastTxs sets after a successful broadcast (unmined),
 //   - REJECTED / DOUBLE_SPEND_ATTEMPTED is re-verified through confirmDoubleSpends
 //     before any terminal failure, preserving the false-double-spend guarantees.
+//
+// For a known transaction the event's status is also stored as its broadcaster status,
+// even when the apply then fails: the broadcaster reported it either way.
 //
 // Returns Known=false for a transaction unknown to this storage. For a known
 // transaction it returns the synchronized statuses for any stored-state change, with
@@ -127,6 +106,10 @@ func (p *process) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.Broa
 			slog.String("externalStatus", ev.Status),
 		)
 		return &wdk.ExternalTxStatusUpdateResult{Known: false}, nil
+	}
+
+	if err = p.knownTxRepo.UpdateBroadcasterStatus(ctx, ev.TxID, ev.StandardizedStatus()); err != nil {
+		return nil, err
 	}
 
 	synchronized, err := p.applyExternalStatus(ctx, &ev, current)
@@ -167,7 +150,7 @@ func (p *process) applyExternalStatus(ctx context.Context, ev *wdk.BroadcastStat
 	}
 
 	switch {
-	case ev.Status == externalTxStatusMined || ev.Status == externalTxStatusImmutable:
+	case ev.Status == wdk.BroadcasterStatusMined || ev.Status == wdk.BroadcasterStatusImmutable:
 		return p.applyExternalMined(ctx, ev)
 	case isExternalBroadcastedStatus(ev.Status):
 		return p.advanceToBroadcastedFromExternalEvent(ctx, ev, current, isExternalNetworkEvidenceStatus(ev.Status))

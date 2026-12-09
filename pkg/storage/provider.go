@@ -1314,15 +1314,24 @@ func (p *Provider) ListTransactions(ctx context.Context, auth wdk.AuthID, args w
 	query := p.KnownTxEntity().Read().Paged(must.ConvertToIntFromUnsigned(args.Limit), must.ConvertToIntFromUnsigned(args.Offset), false)
 
 	if args.Status != nil {
-		query = query.Status().Equals(wdk.ProvenTxReqStatus(*args.Status))
+		query = query.Status().In(args.Status.ProvenTxReqStatuses()...)
+	}
+	if args.BroadcasterStatus != nil {
+		query = query.BroadcasterStatus().Equals(*args.BroadcasterStatus)
 	}
 
-	knownTxs, err := query.TxIDs(txIDs...).Find(ctx)
+	filtered := query.TxIDs(txIDs...)
+
+	knownTxs, err := filtered.Find(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("error listing transactions: %w", err)
 	}
 
-	totalCount := uint64(len(knownTxs))
+	count, err := filtered.Count(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("error counting transactions: %w", err)
+	}
+	totalCount := must.ConvertToUInt64(count)
 
 	txLabelsMap, err := p.repo.GetLabelsForTxIDs(ctx, txIDs)
 	if err != nil {
@@ -1342,9 +1351,10 @@ func (p *Provider) ListTransactions(ctx context.Context, auth wdk.AuthID, args w
 		}
 
 		txUpdate := wdk.CurrentTxStatus{
-			TxID:   ktx.TxID,
-			Status: status,
-			Labels: txLabelsMap[ktx.TxID],
+			TxID:              ktx.TxID,
+			Status:            status,
+			BroadcasterStatus: ktx.BroadcasterStatus,
+			Labels:            txLabelsMap[ktx.TxID],
 		}
 
 		if ref, ok := txReferenceMap[ktx.TxID]; ok {
@@ -1399,12 +1409,13 @@ func (p *Provider) ListTransactions(ctx context.Context, auth wdk.AuthID, args w
 // Only terminal statuses are surfaced. In-flight local states (unsigned, nosend) are
 // deliberately left out so the reported set stays the transactions the caller can act
 // on. When args.Status is set the caller is filtering on a ProvenTxReqStatus, which by
-// definition no KnownTx-less transaction can satisfy, so nothing is added.
+// definition no KnownTx-less transaction can satisfy, so nothing is added; the same
+// holds for args.BroadcasterStatus.
 //
 // TxID is empty for a transaction aborted before signing, since none was ever assigned;
 // callers match those on Reference.
 func localOnlyTerminalTxs(userTxs []*entity.Transaction, reported map[string]struct{}, args wdk.ListTransactionsArgs) []wdk.CurrentTxStatus {
-	if args.Status != nil {
+	if args.Status != nil || args.BroadcasterStatus != nil {
 		return nil
 	}
 
