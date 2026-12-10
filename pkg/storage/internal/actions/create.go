@@ -160,6 +160,8 @@ type create struct {
 	scriptsVerifier wdk.ScriptsVerifier
 	throughput      ThroughputConfig
 	aborter         actionAborter
+	// group is the group committer; nil when group commit is off.
+	group GroupCommitter
 }
 
 func newCreateAction(
@@ -178,6 +180,7 @@ func newCreateAction(
 	scriptsVerifier wdk.ScriptsVerifier,
 	throughput ThroughputConfig,
 	aborter actionAborter,
+	group GroupCommitter,
 ) *create {
 	logger = logging.Child(logger, "createAction")
 	c := &create{
@@ -196,6 +199,7 @@ func newCreateAction(
 		scriptsVerifier: scriptsVerifier,
 		throughput:      throughput,
 		aborter:         aborter,
+		group:           group,
 	}
 
 	if commissionCfg.Enabled() {
@@ -633,7 +637,7 @@ func (c *create) Create(ctx context.Context, userID int, params CreateActionPara
 	}
 
 	err = retryOnContention(ctx, c.logger, c.random, func() error {
-		fundingErr := c.writer.FundAndSave(ctx, fundingClosure)
+		fundingErr := c.runFunding(ctx, fundingClosure)
 
 		// Funding selected an output the UserUTXO index still advertised as
 		// fundable but which is already spent. The failing transaction rolled
@@ -718,6 +722,30 @@ func (c *create) Create(ctx context.Context, userID int, params CreateActionPara
 		InputBeef:               beef,
 		NoSendChangeOutputVouts: c.changeOutputVoutsResult(params.IsNoSend, newOutputs...),
 	}, nil
+}
+
+// runFunding runs one funding attempt through the action writer: on a shared transaction under
+// group commit (SQL writer only), otherwise in its own. The stale-index heal and the contention
+// retry stay with the caller, outside any transaction.
+func (c *create) runFunding(ctx context.Context, build actionstore.Build) error {
+	sqlWriter, ok := c.writer.(actionstore.SQL)
+	if c.group == nil || !ok {
+		return c.writer.FundAndSave(ctx, build)
+	}
+	var verified repo.VerifiedBaskets
+	err := c.group.Do(ctx, func(ctx context.Context, scope GroupScope) error {
+		var err error
+		verified, err = sqlWriter.FundAndSaveInTx(ctx, scope.Tx, build)
+		return err
+	}, func(ctx context.Context) error {
+		// A batch that ran this unit did not commit; FundAndSave remembers its own baskets.
+		verified = nil
+		return c.writer.FundAndSave(ctx, build)
+	})
+	if err == nil {
+		sqlWriter.Repos.RememberBaskets(verified)
+	}
+	return err
 }
 
 // FundingOutcome classifies how a throughput-mode request was funded; it feeds
