@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/mattn/go-sqlite3"
 	"gorm.io/gorm"
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
@@ -411,15 +410,6 @@ func (c *Committer[S]) runBatch(live []*request[S], results []outcome) bool {
 // so a cancellation can interrupt a COMMIT that the server applies.
 func commitRolledBack(err error) bool {
 	return dbretry.Retryable(err) || errors.Is(err, sql.ErrTxDone) || errors.Is(err, pgx.ErrTxCommitRollback)
-}
-
-// sqliteBusy reports a SQLite "database is locked" / "database table is locked" error.
-func sqliteBusy(err error) bool {
-	var sqliteErr sqlite3.Error
-	if !errors.As(err, &sqliteErr) {
-		return false
-	}
-	return sqliteErr.Code == sqlite3.ErrBusy || sqliteErr.Code == sqlite3.ErrLocked
 }
 
 func (c *Committer[S]) abort(tx *gorm.DB, reason string, units int, err error) {
