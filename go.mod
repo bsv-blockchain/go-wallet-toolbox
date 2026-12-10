@@ -3,11 +3,11 @@ module github.com/bsv-blockchain/go-wallet-toolbox
 go 1.27.4
 
 require (
-	github.com/alicebob/miniredis/v2 v2.40.0
+	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/bsv-blockchain/aerospike-client-go/v8 v8.7.1-bsv6
-	github.com/bsv-blockchain/go-bsv-middleware v0.16.5
+	github.com/bsv-blockchain/go-bsv-middleware v0.16.7
 	github.com/bsv-blockchain/go-chaintracks v1.4.9
-	github.com/bsv-blockchain/go-sdk v1.7.9
+	github.com/bsv-blockchain/go-sdk v1.7.10
 	github.com/bsv-blockchain/go-teranode-p2p-client v0.3.5
 	github.com/bsv-blockchain/universal-test-vectors v0.6.1
 	github.com/filecoin-project/go-jsonrpc v0.10.3
@@ -21,7 +21,7 @@ require (
 	github.com/jarcoal/httpmock v1.4.2
 	github.com/mattn/go-sqlite3 v1.14.53
 	github.com/mrz1836/go-whatsonchain v1.4.0
-	github.com/redis/go-redis/v9 v9.24.0
+	github.com/redis/go-redis/v9 v9.24.1
 	github.com/spf13/viper v1.21.0
 	github.com/stretchr/testify v1.12.1
 	go.opentelemetry.io/contrib/instrumentation/net/http/httptrace/otelhttptrace v0.72.0

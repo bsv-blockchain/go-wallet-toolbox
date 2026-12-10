@@ -33,6 +33,7 @@ type KnownTxReader interface {
 	TxIDs(txIDs ...string) KnownTxReadOperations
 	Attempts() NumericCondition[KnownTxReader, uint64]
 	Status() StringEnumCondition[KnownTxReader, wdk.ProvenTxReqStatus]
+	BroadcasterStatus() StringEnumCondition[KnownTxReader, wdk.StandardizedTxStatus]
 	Notified() BoolCondition[KnownTxReader]
 	BlockHeight() NumericCondition[KnownTxReader, uint32]
 	MerkleRoot() StringCondition[KnownTxReader]
@@ -128,6 +129,15 @@ func (k *knownTx) Status() StringEnumCondition[KnownTxReader, wdk.ProvenTxReqSta
 		parent: k,
 		conditionSetter: func(spec *entity.Comparable[wdk.ProvenTxReqStatus]) {
 			k.spec.Status = spec
+		},
+	}
+}
+
+func (k *knownTx) BroadcasterStatus() StringEnumCondition[KnownTxReader, wdk.StandardizedTxStatus] {
+	return &stringEnumCondition[KnownTxReader, wdk.StandardizedTxStatus]{
+		parent: k,
+		conditionSetter: func(spec *entity.Comparable[wdk.StandardizedTxStatus]) {
+			k.spec.BroadcasterStatus = spec
 		},
 	}
 }

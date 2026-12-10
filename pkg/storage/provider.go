@@ -106,6 +106,16 @@ func (u *uow) Do(ctx context.Context, fn func(ctx context.Context, p actions.Pro
 
 var _ wdk.WalletStorageProvider = (*Provider)(nil)
 
+// warnIfZeroFeeOnMainnet logs a warning when a 0 sat/kb fee model is used on
+// mainnet. FeeModel.Validate accepts 0 for fee-free private/test networks, but
+// mainnet miners reject transactions that pay no fee.
+func warnIfZeroFeeOnMainnet(log *slog.Logger, chain defs.BSVNetwork, feeModel defs.FeeModel) {
+	if chain == defs.NetworkMainnet && feeModel.Value == 0 {
+		logging.DefaultIfNil(log).Warn("fee model is 0 sat/kb on mainnet; miners will reject these transactions",
+			slog.String("network", string(chain)))
+	}
+}
+
 // NewGORMProvider creates a new storage provider with GORM repository.
 func NewGORMProvider(chain defs.BSVNetwork, services wdk.Services, opts ...ProviderOption) (*Provider, error) {
 	if services == nil {
@@ -118,6 +128,8 @@ func NewGORMProvider(chain defs.BSVNetwork, services wdk.Services, opts ...Provi
 	}
 
 	log := options.Logger
+
+	warnIfZeroFeeOnMainnet(log, chain, options.FeeModel)
 
 	db, err := configureDatabase(log, options.DBConfig, &options)
 	if err != nil {
@@ -1301,9 +1313,24 @@ func (p *Provider) ListTransactions(ctx context.Context, auth wdk.AuthID, args w
 		}
 	}
 
-	if len(txIDs) == 0 {
-		// No signed transaction, but a locally-terminal one (aborted before it was
-		// ever signed) still has to be reported - see localOnlyTerminalTxs.
+	// A failed or aborted Transaction is reported with that status whatever its KnownTx
+	// status is (see localStatusOverride), so the Status filter matches it on that status,
+	// and every other transaction on its KnownTx status.
+	knownTxIDs := txIDs
+	if args.Status != nil {
+		knownTxIDs = make([]string, 0, len(txIDs))
+		for _, txID := range txIDs {
+			override, overridden := localStatusOverride(txStatusMap[txID])
+			if (overridden && override == *args.Status) || (!overridden && !isLocalStatusOverride(*args.Status)) {
+				knownTxIDs = append(knownTxIDs, txID)
+			}
+		}
+	}
+
+	if len(knownTxIDs) == 0 {
+		// No signed transaction (that matches the Status filter), but a locally-terminal
+		// one (aborted before it was ever signed) still has to be reported - see
+		// localOnlyTerminalTxs.
 		localOnly := localOnlyTerminalTxs(userTxs, nil, args)
 		return &wdk.ListTransactionsResult{
 			TotalTransactions: primitives.PositiveInteger(uint64(len(localOnly))),
@@ -1313,16 +1340,25 @@ func (p *Provider) ListTransactions(ctx context.Context, auth wdk.AuthID, args w
 
 	query := p.KnownTxEntity().Read().Paged(must.ConvertToIntFromUnsigned(args.Limit), must.ConvertToIntFromUnsigned(args.Offset), false)
 
-	if args.Status != nil {
-		query = query.Status().Equals(wdk.ProvenTxReqStatus(*args.Status))
+	if args.Status != nil && !isLocalStatusOverride(*args.Status) {
+		query = query.Status().In(args.Status.ProvenTxReqStatuses()...)
+	}
+	if args.BroadcasterStatus != nil {
+		query = query.BroadcasterStatus().Equals(*args.BroadcasterStatus)
 	}
 
-	knownTxs, err := query.TxIDs(txIDs...).Find(ctx)
+	filtered := query.TxIDs(knownTxIDs...)
+
+	knownTxs, err := filtered.Find(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("error listing transactions: %w", err)
 	}
 
-	totalCount := uint64(len(knownTxs))
+	count, err := filtered.Count(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("error counting transactions: %w", err)
+	}
+	totalCount := must.ConvertToUInt64(count)
 
 	txLabelsMap, err := p.repo.GetLabelsForTxIDs(ctx, txIDs)
 	if err != nil {
@@ -1333,18 +1369,15 @@ func (p *Provider) ListTransactions(ctx context.Context, auth wdk.AuthID, args w
 	reported := make(map[string]struct{}, len(knownTxs))
 	for _, ktx := range knownTxs {
 		status := ktx.Status.ToStandardizedStatus()
-		switch txStatusMap[ktx.TxID] { //nolint:exhaustive // only Failed/Aborted override the KnownTx-derived status; all other TxStatus values keep it
-		case wdk.TxStatusFailed:
-			status = wdk.TxUpdateStatusFailed
-		case wdk.TxStatusAborted:
-			status = wdk.TxUpdateStatusAborted
-		default:
+		if override, ok := localStatusOverride(txStatusMap[ktx.TxID]); ok {
+			status = override
 		}
 
 		txUpdate := wdk.CurrentTxStatus{
-			TxID:   ktx.TxID,
-			Status: status,
-			Labels: txLabelsMap[ktx.TxID],
+			TxID:              ktx.TxID,
+			Status:            status,
+			BroadcasterStatus: ktx.BroadcasterStatus,
+			Labels:            txLabelsMap[ktx.TxID],
 		}
 
 		if ref, ok := txReferenceMap[ktx.TxID]; ok {
@@ -1398,28 +1431,24 @@ func (p *Provider) ListTransactions(ctx context.Context, auth wdk.AuthID, args w
 //
 // Only terminal statuses are surfaced. In-flight local states (unsigned, nosend) are
 // deliberately left out so the reported set stays the transactions the caller can act
-// on. When args.Status is set the caller is filtering on a ProvenTxReqStatus, which by
-// definition no KnownTx-less transaction can satisfy, so nothing is added.
+// on. When args.Status is set, only the transactions reported with that status are
+// added. When args.BroadcasterStatus is set nothing is added: no broadcaster status is
+// stored for a transaction without a KnownTx row.
 //
 // TxID is empty for a transaction aborted before signing, since none was ever assigned;
 // callers match those on Reference.
 func localOnlyTerminalTxs(userTxs []*entity.Transaction, reported map[string]struct{}, args wdk.ListTransactionsArgs) []wdk.CurrentTxStatus {
-	if args.Status != nil {
+	if args.BroadcasterStatus != nil {
 		return nil
 	}
 
 	localOnly := make([]wdk.CurrentTxStatus, 0)
 	for _, tx := range userTxs {
-		// Mirrors the override applied to the KnownTx-backed rows above rather than
+		// Uses the override applied to the KnownTx-backed rows above rather than
 		// TxStatus.ToStandardizedStatus(), which maps 'failed' to InvalidTx. Both halves
 		// of a single result set must label the same local status the same way.
-		var status wdk.StandardizedTxStatus
-		switch tx.Status { //nolint:exhaustive // only the terminal local statuses are reported here
-		case wdk.TxStatusAborted:
-			status = wdk.TxUpdateStatusAborted
-		case wdk.TxStatusFailed:
-			status = wdk.TxUpdateStatusFailed
-		default:
+		status, ok := localStatusOverride(tx.Status)
+		if !ok || (args.Status != nil && status != *args.Status) {
 			continue
 		}
 
@@ -1440,6 +1469,26 @@ func localOnlyTerminalTxs(userTxs []*entity.Transaction, reported map[string]str
 	}
 
 	return localOnly
+}
+
+// localStatusOverride returns the status ListTransactions reports for a transaction whose
+// local status is terminal (failed, aborted) in place of the one its KnownTx maps to, and
+// false for every other local status.
+func localStatusOverride(status wdk.TxStatus) (wdk.StandardizedTxStatus, bool) {
+	switch status { //nolint:exhaustive // only the terminal local statuses override the KnownTx-derived status
+	case wdk.TxStatusFailed:
+		return wdk.TxUpdateStatusFailed, true
+	case wdk.TxStatusAborted:
+		return wdk.TxUpdateStatusAborted, true
+	default:
+		return "", false
+	}
+}
+
+// isLocalStatusOverride reports whether status is one that localStatusOverride returns,
+// i.e. one that only a transaction's local status, never its KnownTx, is reported with.
+func isLocalStatusOverride(status wdk.StandardizedTxStatus) bool {
+	return status == wdk.TxUpdateStatusFailed || status == wdk.TxUpdateStatusAborted
 }
 
 // ProcessNewTip records a new chain tip received from chaintracks.
@@ -1465,8 +1514,12 @@ func (p *Provider) ProcessNewTip(ctx context.Context, height uint32, hash string
 
 // ProcessExternalTxStatusUpdate applies a broadcaster-pushed lifecycle update
 // (e.g. from the Arcade SSE stream) rather than one discovered by polling.
-// Returns the synchronized statuses for any tx whose stored state changed.
-func (p *Provider) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent) ([]wdk.TxSynchronizedStatus, error) {
+// Returns whether the tx is known to this storage, its reference and labels, and the
+// synchronized statuses for any tx whose stored state changed. When the event changes
+// nothing, the reference and labels are only looked up if resolveUnchanged is set.
+// A failed apply for a known tx returns the error with a Known result that has no
+// synchronized statuses, so the event can still be forwarded.
+func (p *Provider) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.BroadcastStatusEvent, resolveUnchanged bool) (*wdk.ExternalTxStatusUpdateResult, error) {
 	var err error
 
 	ctx, span := tracing.StartTracing(
@@ -1478,9 +1531,9 @@ func (p *Provider) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.Bro
 		tracing.EndTracing(span, err)
 	}()
 
-	results, err := p.actions.ProcessExternalTxStatusUpdate(ctx, ev)
+	results, err := p.actions.ProcessExternalTxStatusUpdate(ctx, ev, resolveUnchanged)
 	if err != nil {
-		return nil, fmt.Errorf("failed to process external tx status update: %w", err)
+		return results, fmt.Errorf("failed to process external tx status update: %w", err)
 	}
 
 	return results, nil

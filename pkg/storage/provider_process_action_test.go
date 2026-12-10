@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/fixtures/testusers"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/database/models"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/testabilities/testutils"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/randomizer"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/storage/internal/testabilities"
@@ -217,6 +218,53 @@ func TestProcessAction_DelayedBroadcast(t *testing.T) {
 
 	thenDBState.HasUserTransactionByReference(testusers.Alice, *args.Reference).
 		WithTxID(txID).WithStatus(wdk.TxStatusUnproven)
+}
+
+func TestProcessAction_DelayedBroadcastPublishesWaitingBeforeBroadcasted(t *testing.T) {
+	// given:
+	given, cleanup := testabilities.Given(t)
+	defer cleanup()
+	broadcastedCh := make(chan wdk.CurrentTxStatus, 10)
+	activeStorage := given.Provider().
+		WithRandomizer(randomizer.NewTestRandomizer()).
+		WithBackgroundBroadcasterChannel(broadcastedCh).
+		GORM()
+
+	// and:
+	createActionResult, signedTx := given.Action(activeStorage).WithDelayedBroadcast().Created()
+	txID := signedTx.TxID().String()
+
+	// when:
+	_, err := activeStorage.ProcessAction(t.Context(), testusers.Alice.AuthID(), wdk.ProcessActionArgs{
+		IsNewTx:   true,
+		IsDelayed: true,
+		Reference: to.Ptr(createActionResult.Reference),
+		TxID:      to.Ptr(primitives.TXIDHexString(txID)),
+		RawTx:     signedTx.Bytes(),
+		SendWith:  []primitives.TXIDHexString{},
+	})
+
+	// then:
+	require.NoError(t, err)
+
+	receive := func() wdk.CurrentTxStatus {
+		select {
+		case msg := <-broadcastedCh:
+			return msg
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "timed out waiting for a broadcasted channel event")
+			return wdk.CurrentTxStatus{}
+		}
+	}
+
+	waiting := receive()
+	assert.Equal(t, txID, waiting.TxID)
+	assert.Equal(t, wdk.TxUpdateStatusWaiting, waiting.Status)
+	assert.Equal(t, createActionResult.Reference, waiting.Reference)
+
+	broadcasted := receive()
+	assert.Equal(t, txID, broadcasted.TxID)
+	assert.Equal(t, wdk.TxUpdateStatusBroadcasted, broadcasted.Status)
 }
 
 func TestProcessAction_DelayedBroadcastForManyTransactions(t *testing.T) {
@@ -920,4 +968,78 @@ func TestProcessActionNLockTimeIsFinalThresholdBoundary(t *testing.T) {
 	// then:
 	require.NoError(t, err)
 	require.NotNil(t, result)
+}
+
+// An Arcade SSE event that advances the tx while its delayed POST is still in flight owns the
+// "broadcasted" report (the monitor publishes it from the returned statuses); the late POST
+// result is skipped and must not publish a second one.
+func TestProcessAction_DelayedBroadcastResultSkippedAfterStreamAdvancedTx(t *testing.T) {
+	// given:
+	given, cleanup := testabilities.Given(t)
+	defer cleanup()
+	broadcastedCh := make(chan wdk.CurrentTxStatus, 10)
+	activeStorage := given.Provider().
+		WithRandomizer(randomizer.NewTestRandomizer()).
+		WithBackgroundBroadcasterChannel(broadcastedCh).
+		GORM()
+
+	// and:
+	createActionResult, signedTx := given.Action(activeStorage).WithDelayedBroadcast().Created()
+	txID := signedTx.TxID().String()
+
+	// and: the POST blocks once it reaches ARC.
+	transport := given.Provider().Transport()
+	postsBefore := transport.GetTotalCallCount()
+	given.Provider().ARC().HoldBroadcasting()
+
+	// when:
+	_, err := activeStorage.ProcessAction(t.Context(), testusers.Alice.AuthID(), wdk.ProcessActionArgs{
+		IsNewTx:   true,
+		IsDelayed: true,
+		Reference: to.Ptr(createActionResult.Reference),
+		TxID:      to.Ptr(primitives.TXIDHexString(txID)),
+		RawTx:     signedTx.Bytes(),
+		SendWith:  []primitives.TXIDHexString{},
+	})
+	require.NoError(t, err)
+
+	// and: the POST is in flight.
+	require.Eventually(t, func() bool { return transport.GetTotalCallCount() > postsBefore }, 5*time.Second, time.Millisecond)
+
+	// and: the stream reports the tx before the POST returns.
+	streamResult, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+		TxID:   txID,
+		Status: "SEEN_ON_NETWORK",
+	}, true)
+	require.NoError(t, err)
+
+	// and: the POST returns.
+	given.Provider().ARC().ReleaseBroadcasting()
+
+	// then: the stream advanced the tx, so it reports "broadcasted".
+	require.Len(t, streamResult.Synchronized, 1)
+	assert.Equal(t, wdk.TxUpdateStatusBroadcasted, streamResult.Synchronized[0].Status.ToStandardizedStatus())
+
+	// and: the broadcast path publishes only "waiting", not the late POST result.
+	select {
+	case waiting := <-broadcastedCh:
+		assert.Equal(t, wdk.TxUpdateStatusWaiting, waiting.Status)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "no waiting event on the broadcasted channel")
+	}
+
+	require.Eventually(t, func() bool {
+		var row models.KnownTx
+		require.NoError(t, activeStorage.Database.DB.First(&row, "tx_id = ?", txID).Error)
+		return row.Attempts > 0 // counted after the POST result was handled
+	}, 5*time.Second, 10*time.Millisecond)
+
+	select {
+	case msg := <-broadcastedCh:
+		assert.Failf(t, "unexpected event on the broadcasted channel", "%+v", msg)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// and:
+	testabilities.ThenDBState(t, activeStorage).HasKnownTX(txID).WithStatus(wdk.ProvenTxStatusUnmined)
 }
