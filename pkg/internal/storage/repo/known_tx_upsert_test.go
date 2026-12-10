@@ -62,6 +62,7 @@ func TestUpsertKnownTx_SingleStatementMatchesReadModifyWrite(t *testing.T) {
 			seed: func(db *gorm.DB) {
 				require.NoError(t, db.Model(&models.KnownTx{}).Where("tx_id = ?", txID).Updates(map[string]any{
 					"attempts": 7, "notified": true, "notify": `{"a":1}`, "merkle_path": []byte{9}, "block_height": 5, "was_broadcast": false,
+					"broadcaster_status": wdk.TxUpdateStatusBroadcasted,
 				}).Error)
 			},
 			req: storageentity.UpsertKnownTx{TxID: txID, Status: wdk.ProvenTxStatusSending, RawTx: []byte{4}, InputBeef: []byte{5}},
@@ -124,4 +125,7 @@ func TestUpsertKnownTx_SingleStatementMatchesReadModifyWrite(t *testing.T) {
 		assert.Equal(t, o.row, n.row, "row after step %q", s.name)
 		assert.Equal(t, o.notes, n.notes, "notes after step %q", s.name)
 	}
+
+	// the broadcaster status is local state the upsert must keep, not merely agree on
+	assert.Equal(t, wdk.TxUpdateStatusBroadcasted, newRes[len(newRes)-1].row.BroadcasterStatus)
 }
