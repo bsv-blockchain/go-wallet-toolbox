@@ -56,8 +56,9 @@ type Database struct {
 
 	// PrepareStatements makes GORM prepare each distinct SQL text once per connection and reuse it
 	// (gorm.Config.PrepareStmt). Default false. Mostly useful on SQLite and on Postgres, where the
-	// driver runs in simple-protocol mode and never prepares by itself. The statement cache is
-	// bounded (see DBPreparedStatementCacheSize).
+	// driver runs in simple-protocol mode by default and then never prepares by itself (with
+	// PostgreSQL.ExtendedProtocol on, pgx already prepares and caches statements implicitly). The
+	// statement cache is bounded (see DBPreparedStatementCacheSize).
 	PrepareStatements bool `mapstructure:"prepare_statements"`
 
 	// InsertBatchSize caps the number of rows per INSERT statement for multi-row inserts
