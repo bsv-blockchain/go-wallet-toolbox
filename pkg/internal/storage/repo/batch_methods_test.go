@@ -151,6 +151,28 @@ func TestCreateTransactions_AllBatchSizesGiveTheSameRows(t *testing.T) {
 
 func zeroTime() time.Time { return time.Time{} }
 
+// The largest accepted batch size must fit the widest batched row (an output) under the lowest
+// bind-parameter limit of the supported engines, so a fan-out of that many outputs still inserts.
+func TestCreateTransaction_MaxInsertBatchSizeFitsOutputFanOut(t *testing.T) {
+	f := newBasketFixtureWith(t, withBatchSize(defs.DBMaxInsertBatchSize))
+	ctx := t.Context()
+	user, err := f.repos.CreateUser(ctx, "batch-max-user", "s", wdk.DefaultBasketConfiguration())
+	require.NoError(t, err)
+
+	newTx := f.newTx(user.ID)
+	first := newTx.Outputs[0]
+	for vout := uint32(1); vout < defs.DBMaxInsertBatchSize; vout++ {
+		out := *first
+		out.Vout = vout
+		newTx.Outputs = append(newTx.Outputs, &out)
+	}
+	require.NoError(t, f.repos.CreateTransaction(ctx, newTx))
+
+	var count int64
+	require.NoError(t, f.db.Model(&models.Output{}).Where("user_id = ?", user.ID).Count(&count).Error)
+	assert.Equal(t, int64(defs.DBMaxInsertBatchSize), count)
+}
+
 // With a small batch size the outputs of one transaction are inserted by several statements; they
 // must still share created_at, which the sync chunk ordering (created_at DESC, id) relies on.
 func TestCreateTransaction_BatchedOutputsShareCreatedAt(t *testing.T) {

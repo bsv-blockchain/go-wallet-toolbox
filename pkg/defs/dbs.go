@@ -69,10 +69,11 @@ type Database struct {
 	InsertBatchSize int `mapstructure:"insert_batch_size"`
 }
 
-// DBMaxInsertBatchSize bounds InsertBatchSize. Postgres allows 65535 bind parameters per
-// statement and the widest batched row (an output) binds 21 columns, so 65535/21 = 3120 rows is
-// the hard ceiling; the bound keeps a margin below it.
-const DBMaxInsertBatchSize = 3000
+// DBMaxInsertBatchSize bounds InsertBatchSize. The widest batched row (an output) binds 21
+// columns. SQLite (as built by github.com/mattn/go-sqlite3) allows 32766 bind parameters per
+// statement, the lowest limit of the supported engines (Postgres and MySQL allow 65535), so
+// 32766/21 = 1560 rows is the hard ceiling; the bound keeps a margin below it.
+const DBMaxInsertBatchSize = 1500
 
 // DBPreparedStatementCacheSize bounds the GORM prepared statement cache when PrepareStatements is on.
 // GORM keys the cache by SQL text, so variable-length IN lists and variable-row inserts create one
