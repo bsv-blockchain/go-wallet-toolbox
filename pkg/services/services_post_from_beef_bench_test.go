@@ -87,7 +87,9 @@ func BenchmarkPostFromBEEF(b *testing.B) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{"txid": "accepted", "txStatus": "SEEN_ON_NETWORK"})
+		if err := json.NewEncoder(w).Encode(map[string]string{"txid": "accepted", "txStatus": "SEEN_ON_NETWORK"}); err != nil {
+			b.Errorf("write Arcade response: %v", err)
+		}
 	}))
 	defer arcade.Close()
 

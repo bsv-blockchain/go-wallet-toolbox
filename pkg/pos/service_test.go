@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -179,6 +181,45 @@ func TestSignatureReplayAndTampering(t *testing.T) {
 	tampered.Payload = []byte(strings.Replace(string(signed.Payload), "info", "invite", 1))
 	if e = Verify(context.Background(), tampered); e == nil {
 		t.Fatal("tampered signature accepted")
+	}
+}
+
+type inMemoryStateStore struct {
+	state *State
+}
+
+func (s inMemoryStateStore) Load(context.Context) (*State, error) { return s.state, nil }
+func (inMemoryStateStore) Save(context.Context, *State) error     { return nil }
+
+func TestHandlerReturnsJSONErrorWhenRPCResultCannotBeEncoded(t *testing.T) {
+	cashier := testSigner(t, "02")
+	cashierID := signerIdentity(t, cashier)
+	state := EmptyState()
+	state.Cashiers[cashierID] = &Cashier{State: "active"}
+	terms, err := json.Marshal(Request{Cashier: cashierID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Sales["invoice-1"] = &Sale{
+		Request: &Signed{Payload: terms},
+		Receipt: &Signed{Payload: json.RawMessage(`{`)},
+	}
+	service := &Service{config: Config{Store: inMemoryStateStore{state: state}}}
+	signed, err := Sign(t.Context(), cashier, RPC{1, "status", randomID(), time.Now().UnixMilli(), json.RawMessage(`{"invoice":"invoice-1"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	service.Handler().ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/rpc", bytes.NewReader(body)))
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusInternalServerError)
+	}
+	if got := response.Body.String(); got != "{\"error\":\"Request could not be completed. Check status before retrying payment.\"}\n" {
+		t.Fatalf("unexpected response body: %q", got)
 	}
 }
 

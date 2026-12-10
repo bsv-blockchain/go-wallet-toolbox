@@ -825,10 +825,7 @@ func TestExternalStatusRejectedRacingCompletionLeavesCompletedTxUntouched(t *tes
 			for _, txid := range body.Txids {
 				respItems = append(respItems, map[string]any{"txid": txid, "error": "unknown"})
 			}
-			respBytes, _ := json.Marshal(respItems)
-			resp := httpmock.NewStringResponse(http.StatusOK, string(respBytes))
-			resp.Header.Set("Content-Type", "application/json")
-			return resp, nil
+			return httpmock.NewJsonResponse(http.StatusOK, respItems)
 		})
 
 	// when: the REJECTED event (with double-spend evidence) finishes its verification:
@@ -900,10 +897,7 @@ func TestExternalStatusRejectedWithoutEvidenceRacingCompletionLeavesCompletedTxU
 			for _, txid := range body.Txids {
 				respItems = append(respItems, map[string]any{"txid": txid, "error": "unknown"})
 			}
-			respBytes, _ := json.Marshal(respItems)
-			resp := httpmock.NewStringResponse(http.StatusOK, string(respBytes))
-			resp.Header.Set("Content-Type", "application/json")
-			return resp, nil
+			return httpmock.NewJsonResponse(http.StatusOK, respItems)
 		})
 
 	// when: the REJECTED event (without double-spend evidence) finishes its verification:

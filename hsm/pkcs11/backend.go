@@ -127,7 +127,7 @@ func (b *backend) Identity(context.Context) (*ec.PublicKey, error) {
 	return b.identity, nil
 }
 
-func (b *backend) OpenHMAC(ctx context.Context, peerCompressed, message []byte, revealPoint bool) (_ []byte, _ []byte, _ hsm.HMACSession, resultErr error) {
+func (b *backend) OpenHMAC(ctx context.Context, peerCompressed, message []byte, revealPoint bool) (_, _ []byte, _ hsm.HMACSession, resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, nil, err
 	}
@@ -194,7 +194,7 @@ func (b *backend) Close() error {
 	return b.err
 }
 
-func (b *backend) openPool(ctx context.Context, slotID int, n int, pin []byte) error {
+func (b *backend) openPool(ctx context.Context, slotID, n int, pin []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

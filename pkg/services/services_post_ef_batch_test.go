@@ -375,7 +375,7 @@ func TestPostFromBEEF_PostEFBatchWithArcade(t *testing.T) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(status)
-				_ = json.NewEncoder(w).Encode(map[string]any{"txid": "accepted", "txStatus": "SEEN_ON_NETWORK"})
+				assert.NoError(t, json.NewEncoder(w).Encode(map[string]string{"txid": "accepted", "txStatus": "SEEN_ON_NETWORK"}))
 			}))
 			defer arcade.Close()
 			beef, parent, child := givenParentAndChild(t)
