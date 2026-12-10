@@ -278,6 +278,73 @@ func TestPostFromBEEF_PostEFBatch(t *testing.T) {
 		assert.Equal(t, []string{parent.TxID().String()}, custom.efHexCalls)
 		assert.Empty(t, custom.batchCalls)
 	})
+
+	t.Run("with a PostEF modifier, a failed or miscounted batch answer is an error result of that broadcaster", func(t *testing.T) {
+		tests := map[string]struct {
+			batch   services.PostEFBatchFunc
+			wantErr string
+		}{
+			"the batch call fails": {
+				batch: func(context.Context, []services.EFTransaction) ([]*wdk.PostedTxID, error) {
+					return nil, errors.New("batch endpoint down")
+				},
+				wantErr: "batch endpoint down",
+			},
+			"the batch call answers with two results for one transaction": {
+				batch: func(_ context.Context, txs []services.EFTransaction) ([]*wdk.PostedTxID, error) {
+					return []*wdk.PostedTxID{{TxID: txs[0].TxID}, {TxID: txs[0].TxID}}, nil
+				},
+				wantErr: "batch service returned 2 results for 1 transaction",
+			},
+		}
+		for name, test := range tests {
+			t.Run(name, func(t *testing.T) {
+				// given:
+				beef, parent, _ := givenParentAndChild(t)
+				svc := onlyCustomBroadcasters(t,
+					services.WithCustomImplementation("batch", services.Implementation{PostEFBatch: test.batch}),
+					services.WithPostEFMethodsModifier(func(original []services.Named[services.PostEFFunc]) []services.Named[services.PostEFFunc] {
+						return original
+					}),
+				)
+
+				// when:
+				results, err := svc.PostFromBEEF(t.Context(), beef, []string{parent.TxID().String()})
+
+				// then:
+				require.NoError(t, err)
+				require.Len(t, results, 1)
+				assert.Equal(t, "batch", results[0].Name)
+				require.ErrorContains(t, results[0].Error, test.wantErr)
+			})
+		}
+	})
+
+	t.Run("with a PostEF modifier, a batch-only broadcaster refuses an EF that is not hex", func(t *testing.T) {
+		// given:
+		batch := &recordingBroadcaster{}
+		var postEF services.PostEFFunc
+		onlyCustomBroadcasters(t,
+			services.WithCustomImplementation("batch", batch.postEFBatchOnly()),
+			services.WithPostEFMethodsModifier(func(original []services.Named[services.PostEFFunc]) []services.Named[services.PostEFFunc] {
+				for _, it := range original {
+					if it.Name == "batch" {
+						postEF = it.Item
+					}
+				}
+				return original
+			}),
+		)
+		require.NotNil(t, postEF)
+
+		// when:
+		result, err := postEF(t.Context(), "not hex", "txID")
+
+		// then:
+		require.ErrorContains(t, err, "failed to decode ef hex of tx txID")
+		assert.Nil(t, result)
+		assert.Empty(t, batch.batchCalls)
+	})
 }
 
 // customServicesWithLog builds services that broadcast through Arcade at arcadeURL, or, when
