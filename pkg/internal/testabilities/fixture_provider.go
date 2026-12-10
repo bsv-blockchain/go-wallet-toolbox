@@ -46,6 +46,7 @@ type ProviderFixture interface {
 	WithSSEProofs() ProviderFixture
 	WithGroupCommit(cfg defs.GroupCommit) ProviderFixture
 	WithLogger(logger *slog.Logger) ProviderFixture
+	WithBackgroundBroadcasterChannel(ch chan<- wdk.CurrentTxStatus) ProviderFixture
 
 	GORM() *storage.Provider
 	GORMWithCleanDatabase() *storage.Provider
@@ -69,6 +70,7 @@ type providerFixture struct {
 	utxoManagement         defs.UTXOManagement
 	sseProofs              bool
 	groupCommit            defs.GroupCommit
+	broadcasterChannel     chan<- wdk.CurrentTxStatus
 	randomizer             wdk.Randomizer
 	services               wdk.Services
 	beefVerifierFixture    *beefVerifierFixture
@@ -164,6 +166,11 @@ func (p *providerFixture) WithLogger(logger *slog.Logger) ProviderFixture {
 	return p
 }
 
+func (p *providerFixture) WithBackgroundBroadcasterChannel(ch chan<- wdk.CurrentTxStatus) ProviderFixture {
+	p.broadcasterChannel = ch
+	return p
+}
+
 func (p *providerFixture) withServices() ProviderFixture {
 	p.ARC().IsUpAndRunning()
 
@@ -223,6 +230,7 @@ func (p *providerFixture) GORMWithCleanDatabase() *storage.Provider {
 		storage.WithChangeBasket(p.changeBasket),
 		storage.WithUTXOManagement(p.utxoManagement),
 		storage.WithGroupCommit(p.groupCommit),
+		storage.WithBackgroundBroadcasterChannel(p.broadcasterChannel),
 	}
 	activeStorage, err := storage.NewGORMProvider(p.network, p.storageServices(), append(options, p.providerOptions...)...)
 	p.require.NoError(err)

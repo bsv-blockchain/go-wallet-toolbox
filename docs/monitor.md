@@ -48,6 +48,27 @@ func main() {
 }
 ```
 
+### Event channels
+
+The daemon (and the storage background broadcaster, via `storage.WithBackgroundBroadcasterChannel`) publish transaction updates on the channels the caller passes in. Events are never dropped: whatever a channel cannot take yet is buffered in memory and delivered in order. Components given the same channel share one ordered queue.
+
+| Channel (option) | Status | Published when |
+|---|---|---|
+| `WithBroadcastedTxChannel` | `waiting` | a delayed-broadcast tx is queued |
+| | `broadcasted` | the POST is accepted, or the Arcade SSE stream moves the tx out of `unsent`/`sending` first (exactly one of the two reports it) |
+| | `doubleSpend`, `invalidTx`, `serviceError` | the POST is rejected or fails |
+| `WithProvenTxChannel` | `mined` | a proof arrives over SSE or `check_for_proofs` finds one |
+| | `doubleSpend`, `invalidTx`, `waiting` | SSE REJECTED is confirmed, or is requeued for rebroadcast; `check_for_proofs` finds a changed state |
+| `WithBroadcasterStatusChannel` | `received`, `sentToNetwork`, `acceptedByNetwork`, `seenOnNetwork`, `seenMultipleNodes`, `stumpProcessing`, `mined`, `immutable`, `invalidTx`, `doubleSpend`, `pendingRetry`, `unknown` | every SSE event for a tx known to the storage, whether or not it changed the stored state. Needs `WithBroadcastEventStream`. |
+
+All three channels carry `wdk.CurrentTxStatus`, so one channel can be passed to all of them: the events then arrive in a single order and the reader filters by `Status`. On the broadcaster status channel the Arcade status is mapped by `BroadcastStatusEvent.StandardizedStatus` (`MINED` → `mined`, `REJECTED` → `invalidTx`, `DOUBLE_SPEND_ATTEMPTED` → `doubleSpend`, …; an unrecognized one → `unknown`). On this channel `invalidTx` and `doubleSpend` are what Arcade reported; the storage re-checks them, and the confirmed outcome comes on the proven channel. The event carries the block hash and height, the merkle path when Arcade sends one, and Arcade's extra info and competing txs in `Error`. The events of one tx are published in stream order.
+
+`broadcasted` comes from whichever path moves the tx first, so a host that wants it must pass the same channel to both `storage.WithBackgroundBroadcasterChannel` and `monitor.WithBroadcastedTxChannel`. A host that wires only the storage option misses `broadcasted` whenever the SSE stream gets there first, which with Arcade is most of the time. Before, that event came on the proven channel.
+
+The same status is stored per tx in `known_txs.broadcaster_status`, next to the stored `status`, whether or not anyone subscribes to the channel. `ListTransactions` returns both: `Status` (the wallet's own state: `waiting`, `broadcasted`, `mined`, …) and `BroadcasterStatus` (the latest Arcade status: `seenOnNetwork`, `immutable`, …; empty when none was received). `ListTransactionsArgs` filters on each separately with `Status` and `BroadcasterStatus`. The stored broadcaster status only moves forward along the lifecycle, so a replayed older event does not change it; `unknown` is not stored. It is cleared when the tx is requeued for rebroadcast or its block is reorged out. The column is local to this storage and is not synced.
+
+`infra.Server` does not expose the broadcaster status channel in its configuration; to use it, set up the monitor yourself.
+
 ### SynchronizeTransactionStatuses
 - Reconciles locally stored transaction records with the latest on-chain state.
 - Updates statuses (for example, pending → confirmed/failed) and stores proofs when available.

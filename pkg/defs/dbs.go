@@ -56,8 +56,9 @@ type Database struct {
 
 	// PrepareStatements makes GORM prepare each distinct SQL text once per connection and reuse it
 	// (gorm.Config.PrepareStmt). Default false. Mostly useful on SQLite and on Postgres, where the
-	// driver runs in simple-protocol mode and never prepares by itself. The statement cache is
-	// bounded (see DBPreparedStatementCacheSize).
+	// driver runs in simple-protocol mode by default and then never prepares by itself (with
+	// PostgreSQL.ExtendedProtocol on, pgx already prepares and caches statements implicitly). The
+	// statement cache is bounded (see DBPreparedStatementCacheSize).
 	PrepareStatements bool `mapstructure:"prepare_statements"`
 
 	// InsertBatchSize caps the number of rows per INSERT statement for multi-row inserts
@@ -117,10 +118,11 @@ func (g *GroupCommit) Validate() error {
 	return nil
 }
 
-// DBMaxInsertBatchSize bounds InsertBatchSize. Postgres allows 65535 bind parameters per
-// statement and the widest batched row (an output) binds 21 columns, so 65535/21 = 3120 rows is
-// the hard ceiling; the bound keeps a margin below it.
-const DBMaxInsertBatchSize = 3000
+// DBMaxInsertBatchSize bounds InsertBatchSize. The widest batched row (an output) binds 21
+// columns. SQLite (as built by github.com/mattn/go-sqlite3) allows 32766 bind parameters per
+// statement, the lowest limit of the supported engines (Postgres and MySQL allow 65535), so
+// 32766/21 = 1560 rows is the hard ceiling; the bound keeps a margin below it.
+const DBMaxInsertBatchSize = 1500
 
 // DBPreparedStatementCacheSize bounds the GORM prepared statement cache when PrepareStatements is on.
 // GORM keys the cache by SQL text, so variable-length IN lists and variable-row inserts create one

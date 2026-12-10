@@ -71,6 +71,30 @@ func (p *KnownTx) UpdateKnownTxStatus(ctx context.Context, txID string, status w
 	return updateKnownTxStatus(p.db.WithContext(ctx), txID, status, skipForStatuses, txNotes)
 }
 
+// UpdateBroadcasterStatus stores the broadcaster status of a tx, never moving it backwards.
+// It leaves updated_at alone: the reorg re-prove delay is measured from it.
+func (p *KnownTx) UpdateBroadcasterStatus(ctx context.Context, txID string, status wdk.StandardizedTxStatus) error {
+	var err error
+	ctx, span := tracing.StartTracing(ctx, "Repository-KnownTx-UpdateBroadcasterStatus", attribute.String("TxID", txID), attribute.String("Status", string(status)))
+	defer func() {
+		tracing.EndTracing(span, err)
+	}()
+
+	overwritable := status.OverwritableBroadcasterStatuses()
+	if len(overwritable) == 0 {
+		return nil
+	}
+
+	err = p.db.WithContext(ctx).Model(&models.KnownTx{}).
+		Where("tx_id = ? AND broadcaster_status IN ?", txID, overwritable).
+		UpdateColumn("broadcaster_status", status).
+		Error
+	if err != nil {
+		return fmt.Errorf("failed to update broadcaster status of known tx %s: %w", txID, err)
+	}
+	return nil
+}
+
 // KnownTxNeverPostedStatuses are the KnownTx statuses that carry no post attempt yet:
 // the transaction is queued or freshly recorded, but was never handed to a broadcaster.
 var KnownTxNeverPostedStatuses = []wdk.ProvenTxReqStatus{
@@ -1205,6 +1229,7 @@ func proofTimeoutUpdates(knownTx *models.KnownTx, maxRebroadcastAttempts uint64)
 			"was_broadcast":        true,
 			"rebroadcast_attempts": knownTx.RebroadcastAttempts + 1,
 			"broadcast_at":         nil,
+			"broadcaster_status":   "",
 		}
 	}
 
@@ -1292,19 +1317,21 @@ func (p *KnownTx) conditionsBySpec(spec *pkgentity.KnownTxReadSpecification) []g
 	}
 
 	table := &p.query.KnownTx
+	var conditions []gen.Condition
 	if spec.TxID != nil {
-		return []gen.Condition{table.TxID.Eq(*spec.TxID)}
+		conditions = append(conditions, table.TxID.Eq(*spec.TxID))
 	}
 	if len(spec.TxIDs) > 0 {
-		return []gen.Condition{table.TxID.In(spec.TxIDs...)}
+		conditions = append(conditions, table.TxID.In(spec.TxIDs...))
 	}
-
-	var conditions []gen.Condition
 	if spec.Attempts != nil {
 		conditions = append(conditions, cmpCondition(table.Attempts, spec.Attempts))
 	}
 	if spec.Status != nil {
 		conditions = append(conditions, cmpCondition(table.Status, spec.Status.ToStringComparable()))
+	}
+	if spec.BroadcasterStatus != nil {
+		conditions = append(conditions, cmpCondition(table.BroadcasterStatus, spec.BroadcasterStatus.ToStringComparable()))
 	}
 	if spec.Notified != nil {
 		conditions = append(conditions, cmpBoolCondition(table.Notified, spec.Notified))
@@ -1368,6 +1395,8 @@ func (p *KnownTx) InvalidateMerkleProofsByBlockHash(ctx context.Context, blockHa
 				"attempts":      0,
 				"was_broadcast": true,
 				"status":        wdk.ProvenTxStatusReorg,
+				// The broadcaster reports the tx again for its new block.
+				"broadcaster_status": "",
 				// Restart the proof wait: the re-mined proof is expected over SSE first.
 				// NULL stays NULL: this wallet never posted the tx, so no SSE re-proof comes.
 				"broadcast_at": gorm.Expr("CASE WHEN broadcast_at IS NULL THEN broadcast_at ELSE ? END", time.Now()),
@@ -1408,6 +1437,7 @@ func mapModelToEntityKnownTx(model *models.KnownTx) *pkgentity.KnownTx {
 		UpdatedAt:           model.UpdatedAt,
 		TxID:                model.TxID,
 		Status:              model.Status,
+		BroadcasterStatus:   model.BroadcasterStatus,
 		Attempts:            model.Attempts,
 		Notified:            model.Notified,
 		WasBroadcast:        model.WasBroadcast || model.Status.WasBroadcastStatus(),

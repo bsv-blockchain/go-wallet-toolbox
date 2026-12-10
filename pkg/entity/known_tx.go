@@ -15,6 +15,7 @@ type KnownTx struct {
 	TxID string
 
 	Status              wdk.ProvenTxReqStatus
+	BroadcasterStatus   wdk.StandardizedTxStatus
 	Attempts            uint64
 	Notified            bool
 	WasBroadcast        bool
@@ -48,6 +49,7 @@ type KnownTxReadSpecification struct {
 
 	IncludeHistoryNotes bool
 	Status              *Comparable[wdk.ProvenTxReqStatus]
+	BroadcasterStatus   *Comparable[wdk.StandardizedTxStatus]
 	Attempts            *Comparable[uint64]
 	Notified            *Comparable[bool]
 	BlockHeight         *Comparable[uint32]
