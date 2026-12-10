@@ -208,6 +208,35 @@ func (s ProvenTxReqStatus) ToStandardizedStatus() StandardizedTxStatus {
 	}
 }
 
+// ProvenTxReqStatuses returns every ProvenTxReqStatus that ToStandardizedStatus maps to s.
+// It is empty for a status no ProvenTxReqStatus maps to (e.g. failed, aborted).
+func (s StandardizedTxStatus) ProvenTxReqStatuses() []ProvenTxReqStatus {
+	var result []ProvenTxReqStatus
+	for _, status := range allProvenTxReqStatuses {
+		if status.ToStandardizedStatus() == s {
+			result = append(result, status)
+		}
+	}
+	return result
+}
+
+var allProvenTxReqStatuses = []ProvenTxReqStatus{
+	ProvenTxStatusSending,
+	ProvenTxStatusUnsent,
+	ProvenTxStatusNoSend,
+	ProvenTxStatusUnknown,
+	ProvenTxStatusNonFinal,
+	ProvenTxStatusUnprocessed,
+	ProvenTxStatusUnmined,
+	ProvenTxStatusCallback,
+	ProvenTxStatusUnconfirmed,
+	ProvenTxStatusCompleted,
+	ProvenTxStatusInvalid,
+	ProvenTxStatusDoubleSpend,
+	ProvenTxStatusUnfail,
+	ProvenTxStatusReorg,
+}
+
 // ProvenTxReqProblematicStatuses contains transaction statuses considered problematic, such as unknown, nonfinal, invalid, and double spend.
 var ProvenTxReqProblematicStatuses = []ProvenTxReqStatus{
 	ProvenTxStatusUnknown,
@@ -236,6 +265,10 @@ type CurrentTxStatus struct {
 	Error       *CurrentTxError
 	Reference   string
 	Labels      []string
+	// BroadcasterStatus is the latest lifecycle status reported by the broadcaster
+	// (Arcade SSE), e.g. seenOnNetwork or immutable, stored next to Status. Only
+	// ListTransactions fills it; it is empty when no broadcaster status is known.
+	BroadcasterStatus StandardizedTxStatus
 }
 
 // CurrentTxError represents the error details for a transaction status update, including competing transactions and error messages.

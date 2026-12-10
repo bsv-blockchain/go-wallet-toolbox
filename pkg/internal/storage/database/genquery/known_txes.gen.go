@@ -32,9 +32,14 @@ func newKnownTx(db *gorm.DB, opts ...gen.DOOption) knownTx {
 	_knownTx.UpdatedAt = field.NewTime(tableName, "updated_at")
 	_knownTx.TxID = field.NewString(tableName, "tx_id")
 	_knownTx.Status = field.NewString(tableName, "status")
+	_knownTx.BroadcasterStatus = field.NewString(tableName, "broadcaster_status")
 	_knownTx.Attempts = field.NewUint64(tableName, "attempts")
+	_knownTx.RebroadcastAttempts = field.NewUint64(tableName, "rebroadcast_attempts")
 	_knownTx.Notified = field.NewBool(tableName, "notified")
 	_knownTx.Batch = field.NewString(tableName, "batch")
+	_knownTx.Notify = field.NewString(tableName, "notify")
+	_knownTx.WasBroadcast = field.NewBool(tableName, "was_broadcast")
+	_knownTx.BroadcastAt = field.NewTime(tableName, "broadcast_at")
 	_knownTx.RawTx = field.NewBytes(tableName, "raw_tx")
 	_knownTx.InputBeef = field.NewBytes(tableName, "input_beef")
 	_knownTx.BlockHeight = field.NewUint32(tableName, "block_height")
@@ -55,21 +60,26 @@ func newKnownTx(db *gorm.DB, opts ...gen.DOOption) knownTx {
 type knownTx struct {
 	knownTxDo
 
-	ALL         field.Asterisk
-	CreatedAt   field.Time
-	UpdatedAt   field.Time
-	TxID        field.String
-	Status      field.String
-	Attempts    field.Uint64
-	Notified    field.Bool
-	Batch       field.String
-	RawTx       field.Bytes
-	InputBeef   field.Bytes
-	BlockHeight field.Uint32
-	MerklePath  field.Bytes
-	MerkleRoot  field.String
-	BlockHash   field.String
-	TxNotes     knownTxHasManyTxNotes
+	ALL                 field.Asterisk
+	CreatedAt           field.Time
+	UpdatedAt           field.Time
+	TxID                field.String
+	Status              field.String
+	BroadcasterStatus   field.String
+	Attempts            field.Uint64
+	RebroadcastAttempts field.Uint64
+	Notified            field.Bool
+	Batch               field.String
+	Notify              field.String
+	WasBroadcast        field.Bool
+	BroadcastAt         field.Time
+	RawTx               field.Bytes
+	InputBeef           field.Bytes
+	BlockHeight         field.Uint32
+	MerklePath          field.Bytes
+	MerkleRoot          field.String
+	BlockHash           field.String
+	TxNotes             knownTxHasManyTxNotes
 
 	fieldMap map[string]field.Expr
 }
@@ -80,7 +90,7 @@ func (k knownTx) Table(newTableName string) *knownTx {
 }
 
 func (k knownTx) As(alias string) *knownTx {
-	k.knownTxDo.DO = *k.knownTxDo.As(alias).(*gen.DO)
+	k.knownTxDo.DO = *(k.knownTxDo.As(alias).(*gen.DO))
 	return k.updateTableName(alias)
 }
 
@@ -90,9 +100,14 @@ func (k *knownTx) updateTableName(table string) *knownTx {
 	k.UpdatedAt = field.NewTime(table, "updated_at")
 	k.TxID = field.NewString(table, "tx_id")
 	k.Status = field.NewString(table, "status")
+	k.BroadcasterStatus = field.NewString(table, "broadcaster_status")
 	k.Attempts = field.NewUint64(table, "attempts")
+	k.RebroadcastAttempts = field.NewUint64(table, "rebroadcast_attempts")
 	k.Notified = field.NewBool(table, "notified")
 	k.Batch = field.NewString(table, "batch")
+	k.Notify = field.NewString(table, "notify")
+	k.WasBroadcast = field.NewBool(table, "was_broadcast")
+	k.BroadcastAt = field.NewTime(table, "broadcast_at")
 	k.RawTx = field.NewBytes(table, "raw_tx")
 	k.InputBeef = field.NewBytes(table, "input_beef")
 	k.BlockHeight = field.NewUint32(table, "block_height")
@@ -115,20 +130,26 @@ func (k *knownTx) GetFieldByName(fieldName string) (field.OrderExpr, bool) {
 }
 
 func (k *knownTx) fillFieldMap() {
-	k.fieldMap = make(map[string]field.Expr, 14)
+	k.fieldMap = make(map[string]field.Expr, 19)
 	k.fieldMap["created_at"] = k.CreatedAt
 	k.fieldMap["updated_at"] = k.UpdatedAt
 	k.fieldMap["tx_id"] = k.TxID
 	k.fieldMap["status"] = k.Status
+	k.fieldMap["broadcaster_status"] = k.BroadcasterStatus
 	k.fieldMap["attempts"] = k.Attempts
+	k.fieldMap["rebroadcast_attempts"] = k.RebroadcastAttempts
 	k.fieldMap["notified"] = k.Notified
 	k.fieldMap["batch"] = k.Batch
+	k.fieldMap["notify"] = k.Notify
+	k.fieldMap["was_broadcast"] = k.WasBroadcast
+	k.fieldMap["broadcast_at"] = k.BroadcastAt
 	k.fieldMap["raw_tx"] = k.RawTx
 	k.fieldMap["input_beef"] = k.InputBeef
 	k.fieldMap["block_height"] = k.BlockHeight
 	k.fieldMap["merkle_path"] = k.MerklePath
 	k.fieldMap["merkle_root"] = k.MerkleRoot
 	k.fieldMap["block_hash"] = k.BlockHash
+
 }
 
 func (k knownTx) clone(db *gorm.DB) knownTx {
