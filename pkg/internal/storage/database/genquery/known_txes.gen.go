@@ -90,7 +90,7 @@ func (k knownTx) Table(newTableName string) *knownTx {
 }
 
 func (k knownTx) As(alias string) *knownTx {
-	k.knownTxDo.DO = *(k.knownTxDo.As(alias).(*gen.DO))
+	k.knownTxDo.DO = *k.knownTxDo.As(alias).(*gen.DO)
 	return k.updateTableName(alias)
 }
 
@@ -149,7 +149,6 @@ func (k *knownTx) fillFieldMap() {
 	k.fieldMap["merkle_path"] = k.MerklePath
 	k.fieldMap["merkle_root"] = k.MerkleRoot
 	k.fieldMap["block_hash"] = k.BlockHash
-
 }
 
 func (k knownTx) clone(db *gorm.DB) knownTx {
