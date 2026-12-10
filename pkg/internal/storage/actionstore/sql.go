@@ -21,13 +21,21 @@ type SQL struct {
 // insert rolls the whole attempt back. A concurrent reservation of a selected
 // input surfaces as wdk.ErrUTXOContention, which the caller may retry.
 func (s SQL) FundAndSave(ctx context.Context, build Build) error {
-	return s.Repos.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	var verified repo.VerifiedBaskets
+	txErr := s.Repos.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		action, err := build(func(args funder.FundArgs) (*funder.Result, error) {
 			return s.Funder.FundWithConstraints(ctx, args, tx)
 		})
 		if err != nil {
 			return err
 		}
-		return s.Repos.CreateTransactionInTx(ctx, tx, action)
+		verified, err = s.Repos.CreateTransactionInTx(ctx, tx, action)
+		return err
 	})
+	if txErr != nil {
+		return txErr
+	}
+	// The action and its baskets are committed now.
+	s.Repos.RememberBaskets(verified)
+	return nil
 }
