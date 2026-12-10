@@ -194,6 +194,60 @@ func TestGroupCommit_SendWaitingSweep(t *testing.T) {
 	assert.GreaterOrEqual(t, units-unitsBefore, uint64(2), "the claim and the broadcast result ran grouped")
 }
 
+// TestGroupCommit_BackgroundBroadcaster processes a delayed action with group commit on: the
+// background broadcaster's broadcast result goes through the committer, is published once it was
+// applied, and leaves the tx unmined and the action unproven.
+func TestGroupCommit_BackgroundBroadcaster(t *testing.T) {
+	// given:
+	given, cleanup := testabilities.Given(t)
+	defer cleanup()
+	broadcastedCh := make(chan wdk.CurrentTxStatus, 10)
+	activeStorage := given.Provider().
+		WithRandomizer(randomizer.NewTestRandomizer()).
+		WithBackgroundBroadcasterChannel(broadcastedCh).
+		WithGroupCommit(defs.GroupCommit{Enabled: true}).
+		GORM()
+
+	createActionResult, signedTx := given.Action(activeStorage).WithDelayedBroadcast().Created()
+	txID := signedTx.TxID().String()
+	_, unitsBefore := storage.GroupCommitStats(activeStorage)
+
+	// when:
+	_, err := activeStorage.ProcessAction(t.Context(), testusers.Alice.AuthID(), wdk.ProcessActionArgs{
+		IsNewTx:   true,
+		IsDelayed: true,
+		Reference: to.Ptr(createActionResult.Reference),
+		TxID:      to.Ptr(primitives.TXIDHexString(txID)),
+		RawTx:     signedTx.Bytes(),
+		SendWith:  []primitives.TXIDHexString{},
+	})
+
+	// then:
+	require.NoError(t, err)
+	assert.Equal(t, wdk.TxUpdateStatusWaiting, receiveTxStatus(t, broadcastedCh).Status)
+	broadcasted := receiveTxStatus(t, broadcastedCh)
+	assert.Equal(t, txID, broadcasted.TxID)
+	assert.Equal(t, wdk.TxUpdateStatusBroadcasted, broadcasted.Status)
+
+	thenDBState := testabilities.ThenDBState(t, activeStorage)
+	thenDBState.WaitForTxStatusByReference(testusers.Alice, createActionResult.Reference, wdk.TxStatusUnproven, 5*time.Second)
+	thenDBState.HasKnownTX(txID).WithStatus(wdk.ProvenTxStatusUnmined)
+
+	_, units := storage.GroupCommitStats(activeStorage)
+	assert.GreaterOrEqual(t, units-unitsBefore, uint64(2), "the spend and the background broadcast result ran grouped")
+}
+
+func receiveTxStatus(t *testing.T, ch <-chan wdk.CurrentTxStatus) wdk.CurrentTxStatus {
+	t.Helper()
+	select {
+	case msg := <-ch:
+		return msg
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "timed out waiting for a broadcasted channel event")
+		return wdk.CurrentTxStatus{}
+	}
+}
+
 func knownTxStatus(t *testing.T, provider *storage.Provider, txID string) wdk.ProvenTxReqStatus {
 	t.Helper()
 	statuses, err := provider.Database.CreateRepositories().FindKnownTxStatuses(t.Context(), txID)
