@@ -79,7 +79,8 @@ const externalBroadcastStatusHistoryNote = "externalBroadcastStatus"
 //     before any terminal failure, preserving the false-double-spend guarantees.
 //
 // For a known transaction the event's status is also stored as its broadcaster status,
-// even when the apply then fails: the broadcaster reported it either way.
+// even when the apply then fails: the broadcaster reported it either way. That store is
+// best effort: when it fails, the error is logged and the event is still applied.
 //
 // Returns Known=false for a transaction unknown to this storage. For a known
 // transaction it returns the synchronized statuses for any stored-state change, with
@@ -108,8 +109,14 @@ func (p *process) ProcessExternalTxStatusUpdate(ctx context.Context, ev wdk.Broa
 		return &wdk.ExternalTxStatusUpdateResult{Known: false}, nil
 	}
 
-	if err = p.knownTxRepo.UpdateBroadcasterStatus(ctx, ev.TxID, ev.StandardizedStatus()); err != nil {
-		return nil, err
+	// The broadcaster status only informs ListTransactions. Failing to store it must not
+	// keep the event from being applied or forwarded: the stream cursor moves past it.
+	if statusErr := p.knownTxRepo.UpdateBroadcasterStatus(ctx, ev.TxID, ev.StandardizedStatus()); statusErr != nil {
+		p.logger.WarnContext(ctx, "Failed to store the broadcaster status of a transaction",
+			slog.String("txID", ev.TxID),
+			slog.String("externalStatus", ev.Status),
+			slog.Any("error", statusErr),
+		)
 	}
 
 	synchronized, err := p.applyExternalStatus(ctx, &ev, current)

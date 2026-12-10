@@ -17,7 +17,9 @@ import (
 type extStatusKnownTxRepo struct {
 	KnownTxRepo // embed interface; unimplemented methods panic if unexpectedly called
 
-	status wdk.ProvenTxReqStatus
+	status         wdk.ProvenTxReqStatus
+	broadcasterErr error
+	advanced       bool
 }
 
 func (r *extStatusKnownTxRepo) FindKnownTxStatuses(_ context.Context, txIDs ...string) (map[string]wdk.ProvenTxReqStatus, error) {
@@ -25,10 +27,11 @@ func (r *extStatusKnownTxRepo) FindKnownTxStatuses(_ context.Context, txIDs ...s
 }
 
 func (r *extStatusKnownTxRepo) UpdateBroadcasterStatus(context.Context, string, wdk.StandardizedTxStatus) error {
-	return nil
+	return r.broadcasterErr
 }
 
 func (r *extStatusKnownTxRepo) AdvanceKnownTxToBroadcasted(_ context.Context, _ string, _ []wdk.ProvenTxReqStatus, _ []history.Builder, _ bool) (bool, error) {
+	r.advanced = true
 	return true, nil
 }
 
@@ -121,4 +124,34 @@ func TestProcessExternalTxStatusUpdateLookupFailureIsBestEffort(t *testing.T) {
 			assert.Empty(t, result.Labels)
 		})
 	}
+}
+
+// The broadcaster status only informs ListTransactions, so failing to store it must not
+// keep the event from being applied: the monitor moves the stream cursor past it.
+func TestProcessExternalTxStatusUpdateBroadcasterStatusFailureIsBestEffort(t *testing.T) {
+	// given:
+	knownTxRepo := &extStatusKnownTxRepo{
+		status:         wdk.ProvenTxStatusSending,
+		broadcasterErr: errors.New("injected broadcaster status error"),
+	}
+	p := &process{
+		logger:      logging.NewTestLogger(t),
+		knownTxRepo: knownTxRepo,
+		txRepo:      extStatusTxRepo{},
+	}
+
+	// when:
+	result, err := p.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+		TxID:   "deadbeef",
+		Status: wdk.BroadcasterStatusSeenOnNetwork,
+	}, true)
+
+	// then:
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.True(t, result.Known)
+	assert.True(t, knownTxRepo.advanced)
+	require.Len(t, result.Synchronized, 1)
+	assert.Equal(t, wdk.ProvenTxStatusUnmined, result.Synchronized[0].Status)
+	assert.Equal(t, "ref", result.Reference)
 }
