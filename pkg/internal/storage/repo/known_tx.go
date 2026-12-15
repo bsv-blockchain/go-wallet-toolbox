@@ -750,7 +750,7 @@ func (p *KnownTx) FindKnownTxIDsByStatuses(ctx context.Context, txStatus []wdk.P
 	return mapKnownTxRowsForStatusSync(rows), nil
 }
 
-func (p *KnownTx) FindKnownTxIDsReadyForStatusSync(ctx context.Context, txStatus []wdk.ProvenTxReqStatus, reorgReproveDelay time.Duration, broadcastBefore *time.Time, opts ...queryopts.Options) ([]*entity.KnownTxForStatusSync, error) {
+func (p *KnownTx) FindKnownTxIDsReadyForStatusSync(ctx context.Context, txStatus []wdk.ProvenTxReqStatus, reorgReproveDelay time.Duration, broadcastBefore *time.Time, after *entity.KnownTxSyncCursor, limit int) ([]*entity.KnownTxForStatusSync, error) {
 	var err error
 	ctx, span := tracing.StartTracing(ctx, "Repository-KnownTx-FindKnownTxIDsReadyForStatusSync")
 	defer func() {
@@ -758,10 +758,19 @@ func (p *KnownTx) FindKnownTxIDsReadyForStatusSync(ctx context.Context, txStatus
 	}()
 
 	var rows []*models.KnownTx
+	// Keyset paging in (created_at, tx_id) order: unlike OFFSET it neither skips nor repeats a
+	// row when rows ahead of the cursor leave the set (proven) between pages.
 	query := p.db.WithContext(ctx).
 		Model(&models.KnownTx{}).
-		Select("tx_id, status, attempts, was_broadcast, rebroadcast_attempts, batch").
-		Scopes(scopes.FromQueryOpts(opts)...)
+		Select("tx_id, status, attempts, was_broadcast, rebroadcast_attempts, batch, created_at").
+		Order("created_at ASC").
+		Order("tx_id ASC")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	if after != nil {
+		query = query.Where("(created_at > ? OR (created_at = ? AND tx_id > ?))", after.CreatedAt, after.CreatedAt, after.TxID)
+	}
 	query = withReadyForStatusSyncFilter(query, txStatus)
 	if reorgReproveDelay > 0 {
 		// updated_at is set when HandleReorg clears the proof; attempt counters do not touch it.
@@ -859,6 +868,7 @@ func mapKnownTxRowsForStatusSync(rows []*models.KnownTx) []*entity.KnownTxForSta
 			Status:              row.Status,
 			WasBroadcast:        row.WasBroadcast || row.Status.WasBroadcastStatus(),
 			Batch:               row.Batch,
+			CreatedAt:           row.CreatedAt,
 		}
 	})
 }

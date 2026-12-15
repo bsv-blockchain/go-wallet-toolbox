@@ -182,7 +182,22 @@ With Arcade, `check_for_proofs` polls the merkle path itself only for transactio
 
 The wait applies only when Arcade is enabled **and** has a `callback_token`: without a token, broadcasts carry no `X-CallbackToken` and the SSE stream is not scoped to this wallet, so no proof would arrive. It also assumes the monitor consumes the stream (`monitor.WithBroadcastEventStream`); the infra server wires it. A library user who enables Arcade with a token but does not wire the stream into the monitor should set `proof_check_after_blocks: 0`, or proofs arrive about a block later than they could.
 
+Before it stores a polled proof, `check_for_proofs` computes the merkle root from the proof and checks it against the main chain at the proof's height (`IsValidRootForHeight`, the same check the SSE path makes for a path carried in a `MINED` event). A provider may keep reporting a proof from a block that lost a reorg; such a proof is ignored with a warning and counts as a failed attempt, so the transaction is requeued for rebroadcast once it runs out of attempts instead of being marked mined. If the check itself fails, the proof is not stored either and the transaction is checked again on the next pass.
+
 Without Arcade (or without a callback token), `proof_check_after_blocks` is not used: there is no SSE proof push, so `check_for_proofs` polls every unproven transaction on each run, as before.
+
+### Backlog: how much one run checks
+
+`check_for_proofs` walks the overdue transactions in **passes**, oldest first (by creation time, then txid). One run checks at most `synchronize_tx_statuses.max_txs_per_run` (default 1000) of them and fetches their merkle paths 16 at a time. A run has about one task interval (60 s by default) before its context expires, so it stops starting new lookups once 80% of that time is spent, and stores what it found.
+
+When a run does not reach the end of the backlog, it stores a cursor (the last transaction it got to) in the key-value store, and the next run, one interval later rather than one block later, continues after it. A run that reaches the end closes the pass and marks the block as checked; the next pass starts on the next block.
+
+Each transaction is therefore checked once per pass and never more than once per block, however large the backlog:
+
+- `max_attempts` keeps counting blocks, not runs, so a backlog does not shorten the time before a transaction is requeued for rebroadcast;
+- old transactions that never get a proof cannot hold back younger ones, since a pass moves past them.
+
+A transaction requeued or reorged during a pass keeps its position and is picked up by the next pass. The cursor survives restarts; a run that fails keeps it where it was. `wallet.proofs.overdue_txs` reports the transactions taken by the last run (at most `max_txs_per_run`), not the whole backlog.
 
 **Behaviour change (without Arcade).** A new chaintracks tip no longer starts a proof check, so `check_for_proofs` is the only source of proofs without Arcade. Do not disable it in that setup; the server logs a warning at startup if both Arcade and `check_for_proofs` are off. A proof is now picked up on the next `check_for_proofs` run after the block is seen (60 s by default) instead of right on the new-tip event.
 
@@ -191,5 +206,5 @@ Metrics:
 | Metric | Type | Meaning |
 |---|---|---|
 | `wallet.proofs.overdue_txs` | gauge | Overdue transactions found in the last `check_for_proofs` run |
-| `wallet.proofs.manual_checks_total` | counter (`result` = `found` \| `not_found` \| `error`) | Manual merkle-path checks |
+| `wallet.proofs.manual_checks_total` | counter (`result` = `found` \| `not_found` \| `off_main_chain` \| `error`) | Manual merkle-path checks; `off_main_chain` is a proof from a block not on the main chain |
 | `wallet.proofs.applied_total` | counter (`source` = `sse` \| `manual`) | Proofs applied, by where they came from |

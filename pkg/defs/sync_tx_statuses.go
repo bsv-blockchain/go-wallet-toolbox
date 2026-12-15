@@ -16,6 +16,23 @@ type SynchronizeTxStatuses struct {
 	// proof over SSE first. 0 polls on every run. It applies only when Arcade SSE is
 	// available; without it every unproven tx is polled on every run, as before.
 	ProofCheckAfterBlocks uint `mapstructure:"proof_check_after_blocks"`
+	// MaxTxsPerRun caps how many txs one check_for_proofs run checks, oldest first. A run has
+	// about one task interval to finish, and checks each tx against the network: a larger
+	// backlog is worked off over the following runs instead of overrunning the budget. 0 uses
+	// DefaultMaxTxsPerRun.
+	MaxTxsPerRun uint `mapstructure:"max_txs_per_run"`
+}
+
+// DefaultMaxTxsPerRun is the per-run cap of check_for_proofs when MaxTxsPerRun is not set. It
+// fits the default 1-minute task interval against a remote Arcade with room to spare.
+const DefaultMaxTxsPerRun uint = 1000
+
+// EffectiveMaxTxsPerRun returns MaxTxsPerRun, or DefaultMaxTxsPerRun when it is not set.
+func (s SynchronizeTxStatuses) EffectiveMaxTxsPerRun() uint {
+	if s.MaxTxsPerRun == 0 {
+		return DefaultMaxTxsPerRun
+	}
+	return s.MaxTxsPerRun
 }
 
 // EffectiveProofCheckAfterBlocks returns ProofCheckAfterBlocks when proofs arrive over SSE,
@@ -35,5 +52,6 @@ func DefaultSynchronizeTxStatuses() SynchronizeTxStatuses {
 		CheckNoSendPeriodHours: 24,
 		BlocksDelay:            1,
 		ProofCheckAfterBlocks:  2,
+		MaxTxsPerRun:           DefaultMaxTxsPerRun,
 	}
 }
