@@ -4,7 +4,7 @@
 # platform and stay reproducible; the tag is kept so Dependabot preserves the
 # -alpine variant on bumps (a digest alone is variant-ambiguous and can flip the
 # builder to Debian, which has no `apk`).
-FROM golang:1.27-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
+FROM golang:1.27-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS builder
 
 # Install git, ca-certificates, and SQLite development libraries
 RUN apk add --no-cache git ca-certificates sqlite-dev gcc musl-dev
