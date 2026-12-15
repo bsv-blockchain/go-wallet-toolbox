@@ -170,8 +170,12 @@ func BenchmarkMergeBump_SameHeight(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		beef := transaction.NewBeefV2()
-		beef.MergeBump(existing)
-		beef.MergeBump(incoming)
+		if _, err := beef.MergeBump(existing); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := beef.MergeBump(incoming); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
