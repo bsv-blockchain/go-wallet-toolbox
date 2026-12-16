@@ -119,3 +119,22 @@ func metricPoint(t *testing.T, name string, want attribute.Set) int64 {
 	}
 	return 0
 }
+
+func TestBroadcastRouterCountsNoFailoverWithoutFailoverTargets(t *testing.T) {
+	// given: only the primary is configured, it fails once and the circuit opens
+	given := newRouterFixture(t, 1)
+	given.primary.responses = []func() (*wdk.PostedTxID, error){transportErrorResponse()}
+
+	failovers := func(reason string) int64 {
+		return metricPoint(t, "wallet.broadcast.failovers_total", attrs("reason", reason))
+	}
+	primaryFailedBefore, circuitOpenBefore := failovers("primary_failed"), failovers("circuit_open")
+
+	// when: the primary fails, then the next broadcast finds the circuit open
+	given.broadcast()
+	given.broadcast()
+
+	// then: nothing was routed away from the primary, so no failover is counted
+	assert.Equal(t, int64(0), failovers("primary_failed")-primaryFailedBefore)
+	assert.Equal(t, int64(0), failovers("circuit_open")-circuitOpenBefore)
+}

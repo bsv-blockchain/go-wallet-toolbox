@@ -144,7 +144,7 @@ func newBroadcastRouter(
 // a final error result for the primary is returned instead.
 func (r *broadcastRouter) broadcast(ctx context.Context, tx *broadcastTx, txID string) []*wdk.PostFromBEEFServiceResult {
 	if !r.breaker.Allow(ctx) {
-		metrics.RecordBroadcastFailover(ctx, metrics.FailoverReasonCircuitOpen)
+		r.recordFailover(ctx, metrics.FailoverReasonCircuitOpen)
 		r.logger.WarnContext(
 			ctx, "primary broadcaster circuit is open, failing over",
 			slog.String("txID", txID),
@@ -157,8 +157,16 @@ func (r *broadcastRouter) broadcast(ctx context.Context, tx *broadcastTx, txID s
 	if done {
 		return results
 	}
-	metrics.RecordBroadcastFailover(ctx, metrics.FailoverReasonPrimaryFailed)
+	r.recordFailover(ctx, metrics.FailoverReasonPrimaryFailed)
 	return r.runFailovers(ctx, tx, txID, results)
+}
+
+// recordFailover counts a broadcast routed away from the primary. Without failover
+// targets nothing is routed away, so nothing is counted.
+func (r *broadcastRouter) recordFailover(ctx context.Context, reason string) {
+	if len(r.failovers) > 0 {
+		metrics.RecordBroadcastFailover(ctx, reason)
+	}
 }
 
 // tryPrimary attempts the primary broadcaster, handling a single backpressure retry.
