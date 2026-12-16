@@ -84,7 +84,8 @@ func TestMarkReservedOutputsAsNotSpendable_RejectsAlreadyClaimedOutput(t *testin
 	}
 
 	createErr := db.DB.Transaction(func(tx *gorm.DB) error {
-		return repos.CreateTransactionInTx(ctx, tx, newTxB)
+		_, err := repos.CreateTransactionInTx(ctx, tx, newTxB)
+		return err
 	})
 
 	// then:

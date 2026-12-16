@@ -328,8 +328,9 @@ rather than linear.
 
 Change count derives from `minimum_desired_utxo_value`, clamped by
 `number_of_desired_utxos` and `max_change_outputs_per_tx`, then shrunk while any slice
-would fall below the dust floor — twice the fee of spending a minimal P2PKH input. Change
-below the dust floor is donated to the fee instead of being created.
+would fall below the dust floor — twice the fee of spending a minimal P2PKH input, and
+never less than 1 sat, so a 0 sat/kb fee model never creates a zero-value change output.
+Change below the dust floor is donated to the fee instead of being created.
 
 Baskets: `default` for change, `fuel` and `reserve` for the throughput strategy. Non-change
 baskets get zeroed heuristics. See `plans/high-throughput-utxo-management.md` for the

@@ -410,10 +410,7 @@ func (f *wocFixture) WillRespondOnTxStatus(status int, tc TxStatusExpectation) {
 				})
 			}
 
-			respBytes, _ := json.Marshal(respItems)
-			resp := httpmock.NewStringResponse(status, string(respBytes))
-			resp.Header.Set("Content-Type", "application/json")
-			return resp, nil
+			return httpmock.NewJsonResponse(status, respItems)
 		})
 }
 
@@ -444,10 +441,7 @@ func (f *wocFixture) WillRespondOnTxStatusNotFound() {
 				})
 			}
 
-			respBytes, _ := json.Marshal(respItems)
-			resp := httpmock.NewStringResponse(http.StatusOK, string(respBytes))
-			resp.Header.Set("Content-Type", "application/json")
-			return resp, nil
+			return httpmock.NewJsonResponse(http.StatusOK, respItems)
 		})
 }
 

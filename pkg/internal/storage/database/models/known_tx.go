@@ -12,7 +12,8 @@ type KnownTx struct {
 
 	TxID string `gorm:"type:varchar(64);primaryKey"`
 
-	Status              wdk.ProvenTxReqStatus `gorm:"default:unknown"`
+	Status              wdk.ProvenTxReqStatus    `gorm:"default:unknown"`
+	BroadcasterStatus   wdk.StandardizedTxStatus `gorm:"type:varchar(32);default:''"` // latest Arcade SSE status; local only, not synced
 	Attempts            uint64
 	RebroadcastAttempts uint64 `gorm:"column:rebroadcast_attempts;default:0"`
 	Notified            bool

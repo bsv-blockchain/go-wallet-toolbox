@@ -2,6 +2,7 @@ package pos
 
 import (
 	"encoding/json"
+	"log/slog"
 	"net/http"
 )
 
@@ -27,11 +28,21 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 		result, err := s.Call(r.Context(), signed)
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "Request could not be completed. Check status before retrying payment."})
-			return
+		status := http.StatusBadRequest
+		response := []byte(`{"error":"Request could not be completed. Check status before retrying payment."}`)
+		if err == nil {
+			encoded, err := json.Marshal(map[string]any{"result": result})
+			if err != nil {
+				slog.ErrorContext(r.Context(), "failed to encode POS response", "error", err)
+				status = http.StatusInternalServerError
+			} else {
+				status = http.StatusOK
+				response = encoded
+			}
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"result": result})
+		w.WriteHeader(status)
+		if _, err := w.Write(append(response, '\n')); err != nil {
+			slog.DebugContext(r.Context(), "failed to write POS response", "error", err)
+		}
 	})
 }

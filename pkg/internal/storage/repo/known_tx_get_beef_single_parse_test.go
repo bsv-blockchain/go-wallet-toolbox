@@ -53,7 +53,7 @@ func singleParseTx(lockTime uint32, outputs int, parents []*transaction.Transact
 	return tx
 }
 
-func storeSingleParseKnownTx(t *testing.T, db *database.Database, tx *transaction.Transaction, status wdk.ProvenTxReqStatus, merklePath []byte, inputBEEF []byte) {
+func storeSingleParseKnownTx(t *testing.T, db *database.Database, tx *transaction.Transaction, status wdk.ProvenTxReqStatus, merklePath, inputBEEF []byte) {
 	t.Helper()
 	require.NoError(t, db.DB.Create(&models.KnownTx{
 		TxID:       tx.TxID().String(),

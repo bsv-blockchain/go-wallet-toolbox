@@ -97,7 +97,8 @@ func TestReserveUTXOs_RejectsAlreadyReservedUTXO(t *testing.T) {
 	}
 
 	createErr := db.DB.Transaction(func(tx *gorm.DB) error {
-		return repos.CreateTransactionInTx(ctx, tx, newTxC)
+		_, err := repos.CreateTransactionInTx(ctx, tx, newTxC)
+		return err
 	})
 
 	// then:

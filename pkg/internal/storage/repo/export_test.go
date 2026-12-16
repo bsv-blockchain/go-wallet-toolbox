@@ -2,6 +2,7 @@ package repo
 
 import (
 	"context"
+	"time"
 
 	"gorm.io/gorm"
 
@@ -27,4 +28,23 @@ func NewSpendableChangeOutputsFinderForTest(tx *gorm.DB) func(ctx context.Contex
 		outputs, err := findSpendableChangeOutputsByTxID(ctx, query, txID)
 		return len(outputs), err
 	}
+}
+
+// Test-only handles on the unexported implementations, so external tests and benchmarks can run
+// both implementations of the same operation against the same database.
+var (
+	UpsertKnownTxSingleStatement = upsertKnownTxSingleStatement
+	UpsertKnownTxReadModifyWrite = upsertKnownTxReadModifyWrite
+)
+
+// SetBasketClockForTest replaces the clock of the basket registry behind txs.
+func SetBasketClockForTest(txs *Transactions, now func() time.Time) {
+	txs.baskets.now = now
+}
+
+// BasketRegistrySizeForTest reports how many baskets the registry behind txs holds.
+func BasketRegistrySizeForTest(txs *Transactions) int {
+	txs.baskets.mu.RLock()
+	defer txs.baskets.mu.RUnlock()
+	return len(txs.baskets.entries)
 }

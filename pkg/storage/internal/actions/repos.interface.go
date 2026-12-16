@@ -61,6 +61,7 @@ type KnownTxRepo interface {
 	UpsertKnownTx(ctx context.Context, req *entity.UpsertKnownTx, txNote history.Builder) error
 	FindKnownTxRawTx(ctx context.Context, txID string) ([]byte, error)
 	FindKnownTxStatuses(ctx context.Context, txIDs ...string) (map[string]wdk.ProvenTxReqStatus, error)
+	UpdateBroadcasterStatus(ctx context.Context, txID string, status wdk.StandardizedTxStatus) error
 	FindKnownTxIDsByStatuses(ctx context.Context, txStatus []wdk.ProvenTxReqStatus, opts ...queryopts.Options) ([]*entity.KnownTxForStatusSync, error)
 	// FindKnownTxIDsReadyForStatusSync skips reorged txs whose proof was cleared less than
 	// reorgReproveDelay ago (zero disables the delay).

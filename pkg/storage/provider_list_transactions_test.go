@@ -319,3 +319,84 @@ func TestListTransactions_FailedAndAbortedAreDistinguishable(t *testing.T) {
 		})
 	}
 }
+
+// TestListTransactionsStatusFilterMatchesReportedStatus pins that the Status filter
+// selects on the status ListTransactions reports. A failed or aborted Transaction is
+// reported with that local status whatever its KnownTx status is, so filtering on it
+// must find the transaction, and filtering on its KnownTx-derived status must not.
+func TestListTransactionsStatusFilterMatchesReportedStatus(t *testing.T) {
+	// given:
+	ctx := t.Context()
+	given, cleanup := testabilities.Given(t)
+	defer cleanup()
+
+	activeStorage := given.Provider().WithRandomizer(randomizer.NewTestRandomizer()).GORM()
+
+	// and: a signed nosend tx, aborted, so it has a KnownTx row:
+	createResult, signedTx := given.Action(activeStorage).Created()
+	abortedTxID := signedTx.TxID().String()
+	_, err := activeStorage.ProcessAction(ctx, testusers.Alice.AuthID(), wdk.ProcessActionArgs{
+		IsNewTx:   true,
+		IsNoSend:  true,
+		Reference: to.Ptr(createResult.Reference),
+		TxID:      to.Ptr(primitives.TXIDHexString(abortedTxID)),
+		RawTx:     signedTx.Bytes(),
+		SendWith:  []primitives.TXIDHexString{},
+	})
+	require.NoError(t, err)
+	_, err = activeStorage.AbortAction(ctx, testusers.Alice.AuthID(), wdk.AbortActionArgs{
+		Reference: primitives.Base64String(createResult.Reference),
+	})
+	require.NoError(t, err)
+	knownTxs, err := activeStorage.KnownTxEntity().Read().TxID(abortedTxID).Find(ctx)
+	require.NoError(t, err)
+	require.Len(t, knownTxs, 1)
+	knownTxStatus := knownTxs[0].Status.ToStandardizedStatus()
+	require.NotEqual(t, wdk.TxUpdateStatusAborted, knownTxStatus)
+
+	// and: a tx aborted before it was ever signed, so it has no KnownTx row:
+	unsignedResult, _ := given.Action(activeStorage).WithSatoshisToInternalize(20_000).Created()
+	_, err = activeStorage.AbortAction(ctx, testusers.Alice.AuthID(), wdk.AbortActionArgs{
+		Reference: primitives.Base64String(unsignedResult.Reference),
+	})
+	require.NoError(t, err)
+
+	// and: a broadcast tx:
+	_, broadcastTx := given.Action(activeStorage).WithSatoshisToInternalize(30_000).Processed()
+
+	list := func(status wdk.StandardizedTxStatus) *wdk.ListTransactionsResult {
+		result, listErr := activeStorage.ListTransactions(ctx, testusers.Alice.AuthID(), wdk.ListTransactionsArgs{
+			Limit:  100,
+			Status: to.Ptr(status),
+		})
+		require.NoError(t, listErr)
+		for _, tx := range result.Transactions {
+			assert.Equal(t, status, tx.Status, "every listed tx must have the filtered status")
+		}
+		assert.EqualValues(t, len(result.Transactions), result.TotalTransactions)
+		return result
+	}
+
+	// when:
+	aborted := list(wdk.TxUpdateStatusAborted)
+
+	// then: both aborted txs are found, the one with a KnownTx row and the one without:
+	require.Len(t, aborted.Transactions, 2)
+	references := []string{aborted.Transactions[0].Reference, aborted.Transactions[1].Reference}
+	assert.ElementsMatch(t, []string{createResult.Reference, unsignedResult.Reference}, references)
+
+	// and: the aborted tx is not listed under its KnownTx-derived status:
+	for _, tx := range list(knownTxStatus).Transactions {
+		assert.NotEqual(t, abortedTxID, tx.TxID)
+	}
+
+	// and: the other filters still select on the KnownTx status:
+	broadcasted := list(wdk.TxUpdateStatusBroadcasted).Transactions
+	broadcastedTxIDs := make([]string, 0, len(broadcasted))
+	for _, tx := range broadcasted {
+		broadcastedTxIDs = append(broadcastedTxIDs, tx.TxID)
+	}
+	assert.Contains(t, broadcastedTxIDs, broadcastTx.TxID().String())
+	assert.NotContains(t, broadcastedTxIDs, abortedTxID)
+	assert.Empty(t, list(wdk.TxUpdateStatusFailed).Transactions)
+}

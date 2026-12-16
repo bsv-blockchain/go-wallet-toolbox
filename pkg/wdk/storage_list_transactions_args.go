@@ -13,6 +13,9 @@ type ListTransactionsArgs struct {
 	Offset primitives.PositiveInteger `json:"offset,omitempty"`
 	// Status filters transactions by their update status
 	Status *StandardizedTxStatus `json:"status,omitempty"`
+	// BroadcasterStatus filters transactions by the latest status reported by the
+	// broadcaster (see CurrentTxStatus.BroadcasterStatus), independently of Status
+	BroadcasterStatus *StandardizedTxStatus `json:"broadcasterStatus,omitempty"`
 	// TxIDs filters transactions by any of the specified transaction IDs
 	TxIDs []string `json:"txids,omitempty"`
 	// Labels filters transactions by their labels

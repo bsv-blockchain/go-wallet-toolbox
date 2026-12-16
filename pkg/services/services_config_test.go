@@ -405,6 +405,15 @@ func TestServicesConfig_ToImplementation(t *testing.T) {
 
 	// and:
 	mock.allCalled(t)
+
+	// when: the source has a PostEFBatch method
+	batch := &recordingBroadcaster{}
+	batchImpl := services.ToImplementation(batch)
+	require.NotNil(t, batchImpl.PostEFBatch)
+	_, err = batchImpl.PostEFBatch(context.Background(), []services.EFTransaction{{TxID: "txID"}})
+	// then:
+	require.NoError(t, err)
+	assert.Len(t, batch.batchCalls, 1)
 }
 
 type mockPartialRawTxImplementation struct {
