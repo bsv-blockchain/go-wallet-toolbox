@@ -53,12 +53,12 @@ func TestStaysClosedBelowThreshold(t *testing.T) {
 	cb, _ := newBreaker(t, 3)
 
 	// when:
-	cb.RecordFailure()
-	cb.RecordFailure()
+	cb.RecordFailure(t.Context())
+	cb.RecordFailure(t.Context())
 
 	// then:
 	assert.Equal(t, circuitbreaker.StateClosed, cb.State())
-	assert.True(t, cb.Allow())
+	assert.True(t, cb.Allow(t.Context()))
 }
 
 func TestOpensAtThreshold(t *testing.T) {
@@ -77,12 +77,12 @@ func TestOpensAtThreshold(t *testing.T) {
 
 			// when:
 			for i := 0; i < test.failures; i++ {
-				cb.RecordFailure()
+				cb.RecordFailure(t.Context())
 			}
 
 			// then:
 			assert.Equal(t, circuitbreaker.StateOpen, cb.State())
-			assert.False(t, cb.Allow())
+			assert.False(t, cb.Allow(t.Context()))
 		})
 	}
 }
@@ -92,96 +92,96 @@ func TestSuccessBetweenFailuresResetsCount(t *testing.T) {
 	cb, _ := newBreaker(t, 3)
 
 	// when:
-	cb.RecordFailure()
-	cb.RecordFailure()
-	cb.RecordSuccess()
-	cb.RecordFailure()
-	cb.RecordFailure()
+	cb.RecordFailure(t.Context())
+	cb.RecordFailure(t.Context())
+	cb.RecordSuccess(t.Context())
+	cb.RecordFailure(t.Context())
+	cb.RecordFailure(t.Context())
 
 	// then:
 	assert.Equal(t, circuitbreaker.StateClosed, cb.State())
-	assert.True(t, cb.Allow())
+	assert.True(t, cb.Allow(t.Context()))
 }
 
 func TestOpenAllowsSingleTrialPerProbeInterval(t *testing.T) {
 	// given:
 	cb, clock := newBreaker(t, 1)
-	cb.RecordFailure()
+	cb.RecordFailure(t.Context())
 	require.Equal(t, circuitbreaker.StateOpen, cb.State())
-	require.False(t, cb.Allow())
+	require.False(t, cb.Allow(t.Context()))
 
 	// when: the probe interval elapses
 	clock.Advance(probeInterval)
 
 	// then: exactly one trial is allowed (half-open)
-	assert.True(t, cb.Allow())
+	assert.True(t, cb.Allow(t.Context()))
 	assert.Equal(t, circuitbreaker.StateHalfOpen, cb.State())
-	assert.False(t, cb.Allow())
-	assert.False(t, cb.Allow())
+	assert.False(t, cb.Allow(t.Context()))
+	assert.False(t, cb.Allow(t.Context()))
 
 	// when: another probe interval elapses without a recorded result
 	clock.Advance(probeInterval)
 
 	// then: one more trial is allowed
-	assert.True(t, cb.Allow())
-	assert.False(t, cb.Allow())
+	assert.True(t, cb.Allow(t.Context()))
+	assert.False(t, cb.Allow(t.Context()))
 }
 
 func TestOpenDisallowsBeforeProbeInterval(t *testing.T) {
 	// given:
 	cb, clock := newBreaker(t, 1)
-	cb.RecordFailure()
+	cb.RecordFailure(t.Context())
 
 	// when: not quite a full probe interval has elapsed
 	clock.Advance(probeInterval - time.Millisecond)
 
 	// then:
-	assert.False(t, cb.Allow())
+	assert.False(t, cb.Allow(t.Context()))
 	assert.Equal(t, circuitbreaker.StateOpen, cb.State())
 }
 
 func TestHalfOpenSuccessClosesCircuit(t *testing.T) {
 	// given: a half-open circuit
 	cb, clock := newBreaker(t, 2)
-	cb.RecordFailure()
-	cb.RecordFailure()
+	cb.RecordFailure(t.Context())
+	cb.RecordFailure(t.Context())
 	clock.Advance(probeInterval)
-	require.True(t, cb.Allow())
+	require.True(t, cb.Allow(t.Context()))
 	require.Equal(t, circuitbreaker.StateHalfOpen, cb.State())
 
 	// when:
-	cb.RecordSuccess()
+	cb.RecordSuccess(t.Context())
 
 	// then:
 	assert.Equal(t, circuitbreaker.StateClosed, cb.State())
-	assert.True(t, cb.Allow())
+	assert.True(t, cb.Allow(t.Context()))
 
 	// and: failure count was reset - a single failure must not reopen (threshold 2)
-	cb.RecordFailure()
+	cb.RecordFailure(t.Context())
 	assert.Equal(t, circuitbreaker.StateClosed, cb.State())
 }
 
 func TestHalfOpenFailureReopensAndRestartsWindow(t *testing.T) {
 	// given: a half-open circuit
 	cb, clock := newBreaker(t, 1)
-	cb.RecordFailure()
+	cb.RecordFailure(t.Context())
 	clock.Advance(probeInterval)
-	require.True(t, cb.Allow())
+	require.True(t, cb.Allow(t.Context()))
 	require.Equal(t, circuitbreaker.StateHalfOpen, cb.State())
 
 	// when: the trial fails
-	cb.RecordFailure()
+	cb.RecordFailure(t.Context())
 
 	// then: circuit reopens
 	assert.Equal(t, circuitbreaker.StateOpen, cb.State())
-	assert.False(t, cb.Allow())
+	assert.False(t, cb.Allow(t.Context()))
 
 	// and: the trial window restarts from the failure moment
 	clock.Advance(probeInterval - time.Millisecond)
-	assert.False(t, cb.Allow())
+	assert.False(t, cb.Allow(t.Context()))
 
 	clock.Advance(time.Millisecond)
-	assert.True(t, cb.Allow())
+	assert.True(t, cb.Allow(t.Context()))
 	assert.Equal(t, circuitbreaker.StateHalfOpen, cb.State())
 }
 
@@ -195,24 +195,24 @@ func TestZeroProbeIntervalStillRateLimitsTrials(t *testing.T) {
 	})
 
 	// when: the threshold is reached
-	cb.RecordFailure()
+	cb.RecordFailure(t.Context())
 	require.Equal(t, circuitbreaker.StateOpen, cb.State())
 
 	// then: the open breaker does not admit every call
-	assert.False(t, cb.Allow())
-	assert.False(t, cb.Allow())
+	assert.False(t, cb.Allow(t.Context()))
+	assert.False(t, cb.Allow(t.Context()))
 
 	// and: after the defaulted 1s interval, exactly one trial is allowed
 	clock.Advance(time.Second)
-	assert.True(t, cb.Allow())
+	assert.True(t, cb.Allow(t.Context()))
 	assert.Equal(t, circuitbreaker.StateHalfOpen, cb.State())
-	assert.False(t, cb.Allow())
+	assert.False(t, cb.Allow(t.Context()))
 }
 
 func TestConcurrentAllowAdmitsExactlyOneTrial(t *testing.T) {
 	// given: an open breaker whose probe interval has elapsed
 	cb, clock := newBreaker(t, 1)
-	cb.RecordFailure()
+	cb.RecordFailure(t.Context())
 	require.Equal(t, circuitbreaker.StateOpen, cb.State())
 	clock.Advance(probeInterval)
 
@@ -226,7 +226,7 @@ func TestConcurrentAllowAdmitsExactlyOneTrial(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			if cb.Allow() {
+			if cb.Allow(t.Context()) {
 				allowed.Add(1)
 			}
 		}()
@@ -244,11 +244,11 @@ func TestRecordSuccessFromClosedKeepsClosed(t *testing.T) {
 	cb, _ := newBreaker(t, 3)
 
 	// when:
-	cb.RecordSuccess()
+	cb.RecordSuccess(t.Context())
 
 	// then:
 	assert.Equal(t, circuitbreaker.StateClosed, cb.State())
-	assert.True(t, cb.Allow())
+	assert.True(t, cb.Allow(t.Context()))
 }
 
 func TestStartHealthProbeClosesCircuitWhenProbeSucceeds(t *testing.T) {
@@ -267,7 +267,7 @@ func TestStartHealthProbeClosesCircuitWhenProbeSucceeds(t *testing.T) {
 		ProbeInterval:    10 * time.Millisecond,
 		Probe:            probe,
 	})
-	cb.RecordFailure()
+	cb.RecordFailure(t.Context())
 	require.Equal(t, circuitbreaker.StateOpen, cb.State())
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -302,7 +302,7 @@ func TestStartHealthProbeClosesCircuitWhenProbeSucceeds(t *testing.T) {
 func TestStartHealthProbeNilProbeReturnsImmediately(t *testing.T) {
 	// given: a breaker without a probe
 	cb, _ := newBreaker(t, 1)
-	cb.RecordFailure()
+	cb.RecordFailure(t.Context())
 
 	done := make(chan struct{})
 	go func() {

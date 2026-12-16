@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-chaintracks/chaintracks"
+	"github.com/bsv-blockchain/go-sdk/block"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -165,4 +166,66 @@ func TestService_RecordsChainMetrics(t *testing.T) {
 	assert.EqualValues(t, 1, bucketDelta(before.depthBuckets, after.depthBuckets, 0), "depth 1 in (-inf,1]")
 	assert.EqualValues(t, 1, bucketDelta(before.depthBuckets, after.depthBuckets, 1), "depth 2 in (1,2]")
 	assert.EqualValues(t, 1, bucketDelta(before.depthBuckets, after.depthBuckets, 2), "depth 3 in (2,3]")
+}
+
+func TestService_ReportsTipAge(t *testing.T) {
+	// given: chaintracks already knows a tip mined two minutes ago
+	now := time.Now()
+	mockCT := testabilities.NewMockChaintracks().SetTip(tipAt(900_000, now.Add(-2*time.Minute)))
+
+	service, err := chaintracksclient.New(logging.NewTestLogger(t), nil, chaintracksclient.WithChaintracks(mockCT))
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	tips := make(chan *chaintracks.BlockHeader, 1)
+
+	// when:
+	require.NoError(t, service.Start(ctx, chaintracksclient.Callbacks{
+		OnTip: func(header *chaintracks.BlockHeader) error {
+			tips <- header
+			return nil
+		},
+		OnReorg: func(*chaintracks.ReorgEvent) error { return nil },
+	}))
+
+	// then: the age is seeded from the current tip
+	age, ok := tipAge(t)
+	require.True(t, ok)
+	assert.InDelta(t, 120, age, 5)
+
+	// when: a newer tip arrives
+	mockCT.SendTip(tipAt(900_001, now.Add(-10*time.Second)))
+	select {
+	case <-tips:
+	case <-time.After(time.Second):
+		t.Fatal("tip not delivered")
+	}
+
+	// then:
+	age, ok = tipAge(t)
+	require.True(t, ok)
+	assert.InDelta(t, 10, age, 5)
+}
+
+func tipAt(height uint32, mined time.Time) *chaintracks.BlockHeader {
+	return &chaintracks.BlockHeader{
+		Header: &block.Header{Timestamp: uint32(mined.Unix())}, //nolint:gosec // G115: unix seconds fit in uint32 until 2106
+		Height: height,
+	}
+}
+
+func tipAge(t *testing.T) (int64, bool) {
+	t.Helper()
+	var data metricdata.ResourceMetrics
+	require.NoError(t, metricsReader.Collect(t.Context(), &data))
+	for _, scope := range data.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if gauge, ok := m.Data.(metricdata.Gauge[int64]); ok && m.Name == "wallet.chain.tip_age_seconds" && len(gauge.DataPoints) > 0 {
+				return gauge.DataPoints[0].Value, true
+			}
+		}
+	}
+	return 0, false
 }

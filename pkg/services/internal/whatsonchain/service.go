@@ -595,14 +595,14 @@ func (woc *WhatsOnChain) GetStatusForTxIDs(ctx context.Context, txIDs []string) 
 func (woc *WhatsOnChain) mapSingleTxStatus(tx *wocsdk.TxStatus) wdk.TxStatusDetail {
 	if tx.Error != "" {
 		if tx.Error != "unknown" {
-			woc.logger.WarnContext(context.Background(), "unexpected error for tx", slog.String("txid", tx.TxID), slog.String("error", tx.Error))
+			woc.logger.WarnContext(context.Background(), "unexpected error for tx", slog.String("txID", tx.TxID), slog.String("error", tx.Error))
 		}
 		return wdk.TxStatusDetail{TxID: tx.TxID, Depth: nil, Status: wdk.ResultStatusForTxIDNotFound.String()}
 	}
 
 	if tx.Confirmations <= 0 {
 		if tx.BlockHash != "" {
-			woc.logger.WarnContext(context.Background(), "blockhash present but non-positive confirmations", slog.String("txid", tx.TxID), slog.String("blockhash", tx.BlockHash), slog.Int64("confirmations", tx.Confirmations))
+			woc.logger.WarnContext(context.Background(), "blockhash present but non-positive confirmations", slog.String("txID", tx.TxID), slog.String("blockhash", tx.BlockHash), slog.Int64("confirmations", tx.Confirmations))
 		}
 		return wdk.TxStatusDetail{TxID: tx.TxID, Depth: to.Ptr(0), Status: wdk.ResultStatusForTxIDKnown.String()}
 	}

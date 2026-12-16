@@ -66,6 +66,7 @@ func (c *configurer) WithHandler(handlerType defs.LogHandler, writer io.Writer) 
 	default:
 		panic("unsupported handler type")
 	}
+	c.handler = WithTraceContext(c.handler)
 	return c
 }
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
+	"time"
 
 	"github.com/bsv-blockchain/go-chaintracks/chaintracks"
 	"github.com/bsv-blockchain/go-chaintracks/config"
@@ -32,6 +34,9 @@ type Adapter struct {
 	ct        chaintracks.Chaintracks
 	tipChan   <-chan *chaintracks.BlockHeader
 	reorgChan <-chan *chaintracks.ReorgEvent
+
+	// tipTimestamp is the block timestamp (unix seconds) of the latest tip; 0 while unknown.
+	tipTimestamp atomic.Int64
 }
 
 // New creates a new chaintracks adapter with the given configuration and P2P client
@@ -65,7 +70,27 @@ func (a *Adapter) Start(ctx context.Context, cb Callbacks) error {
 	a.subscribeToTipChan(ctx, cb.OnTip)
 	a.subscribeToReorgChan(ctx, cb.OnReorg)
 
+	metrics.InitChainCounters(ctx)
+	if tip := a.ct.GetTip(ctx); tip != nil && tip.Header != nil {
+		a.tipTimestamp.CompareAndSwap(0, int64(tip.Timestamp))
+	}
+	unregister, err := metrics.RegisterChainTipAgeGauge(a.tipAge)
+	if err != nil {
+		return fmt.Errorf("failed to register chain tip age gauge: %w", err)
+	}
+	context.AfterFunc(ctx, unregister)
+
 	return nil
+}
+
+// tipAge reports the seconds since the latest tip's block timestamp, or ok=false while
+// no tip is known. Miner clocks may run ahead, so a negative age is reported as 0.
+func (a *Adapter) tipAge() (seconds int64, ok bool) {
+	ts := a.tipTimestamp.Load()
+	if ts == 0 {
+		return 0, false
+	}
+	return max(0, time.Now().Unix()-ts), true
 }
 
 // subscribeToTipChan subscribes to new block tip events and processes them with the provided callback
@@ -83,6 +108,9 @@ func (a *Adapter) subscribeToTipChan(ctx context.Context, cb func(*chaintracks.B
 				continue
 			}
 			metrics.RecordChainTipHeight(ctx, header.Height)
+			if header.Header != nil {
+				a.tipTimestamp.Store(int64(header.Timestamp))
+			}
 			if err := cb(header); err != nil {
 				a.logger.ErrorContext(ctx, "onTip callback failed",
 					"height", header.Height,

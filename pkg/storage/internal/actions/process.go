@@ -616,6 +616,7 @@ func (p *process) collectPostedBroadcastResults(ctx context.Context, logger *slo
 		if err != nil {
 			return nil, err
 		}
+		logBroadcastResult(ctx, p.logger, broadcastedTxID, reviewActionResult.Status)
 		if !applied && posted.dropSkippedResults {
 			// Another path already moved the tx past the broadcast stage and reported it.
 			continue
@@ -634,6 +635,15 @@ func (p *process) collectPostedBroadcastResults(ctx context.Context, logger *slo
 		SendWithResults:   posted.sendWithResults,
 		NotDelayedResults: posted.notDelayedResults,
 	}, nil
+}
+
+// logBroadcastResult logs the outcome of posting one transaction: info on success, warn otherwise.
+func logBroadcastResult(ctx context.Context, logger *slog.Logger, txID string, status wdk.ReviewActionResultStatus) {
+	if status == wdk.ReviewActionResultStatusSuccess {
+		logger.InfoContext(ctx, "Successfully broadcasted transaction", slog.String("txID", txID), slog.String("status", string(status)))
+		return
+	}
+	logger.WarnContext(ctx, "Transaction broadcast failed", slog.String("txID", txID), slog.String("status", string(status)))
 }
 
 func (p *process) resultForPostedTx(ctx context.Context, logger *slog.Logger, broadcastedTxID string, posted postedBroadcast) (wdk.SendWithResult, wdk.ReviewActionResult, bool, error) {
@@ -752,7 +762,7 @@ func (p *process) processDelayedTransactions(ctx context.Context, txIDs []string
 	// same ordered stream.
 	p.publishQueuedForBroadcast(ctx, queued)
 
-	added := p.backgroundBroadcaster.Add(beef, queued)
+	added := p.backgroundBroadcaster.Add(ctx, beef, queued)
 	if !added {
 		p.recordBroadcasterOverflow(ctx, len(queued))
 	}
@@ -1200,7 +1210,7 @@ func (p *process) BackgroundBroadcast(ctx context.Context, beef *transaction.Bee
 			return nil, fmt.Errorf("failed to update single tx after background broadcast (txID: %s): %w", broadcastedTxID, err)
 		}
 
-		p.logger.DebugContext(ctx, "Background broadcast result", "txID", broadcastedTxID, "status", reviewActionResult.Status)
+		logBroadcastResult(ctx, p.logger, broadcastedTxID, reviewActionResult.Status)
 		if !applied {
 			// Another path already moved the tx past the broadcast stage and reported it.
 			continue

@@ -4,12 +4,16 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/metrics"
 )
 
 const (
@@ -49,6 +53,7 @@ type StatusEvent struct {
 // An error returned by onEvent is only logged - the event still counts as delivered.
 func (s *Service) StreamEvents(ctx context.Context, lastEventID string, onEvent func(ev StatusEvent) error) error {
 	backoff := sseBackoffBase
+	metrics.InitArcadeEventsCounters(ctx)
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -60,6 +65,7 @@ func (s *Service) StreamEvents(ctx context.Context, lastEventID string, onEvent 
 			return ctxErr
 		}
 		if err != nil {
+			metrics.RecordArcadeEventsReconnect(ctx, metrics.ReconnectReasonError)
 			s.logger.WarnContext(
 				ctx, "arcade events stream interrupted, reconnecting",
 				slog.String("error", err.Error()),
@@ -67,6 +73,7 @@ func (s *Service) StreamEvents(ctx context.Context, lastEventID string, onEvent 
 				slog.Duration("backoff", backoff),
 			)
 		} else {
+			metrics.RecordArcadeEventsReconnect(ctx, metrics.ReconnectReasonClosed)
 			s.logger.DebugContext(
 				ctx, "arcade events stream closed by server, reconnecting",
 				slog.Int("deliveredEvents", delivered),
@@ -103,7 +110,7 @@ func (s *Service) streamOnce(ctx context.Context, lastEventID *string, onEvent f
 
 	req, err := http.NewRequestWithContext(connCtx, http.MethodGet, s.eventsURL, nil)
 	if err != nil {
-		return 0, fmt.Errorf("failed to create arcade events request: %w", err)
+		return 0, fmt.Errorf("failed to create arcade events request: %w", s.redactURLError(err))
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Cache-Control", "no-cache")
@@ -117,7 +124,7 @@ func (s *Service) streamOnce(ctx context.Context, lastEventID *string, onEvent f
 
 	response, err := s.sseClient.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("failed to connect to arcade events stream: %w", err)
+		return 0, fmt.Errorf("failed to connect to arcade events stream: %w", s.redactURLError(err))
 	}
 	defer func() {
 		_ = response.Body.Close()
@@ -157,6 +164,16 @@ func (s *Service) streamOnce(ctx context.Context, lastEventID *string, onEvent f
 	// an incomplete frame at the end of the stream is discarded per the SSE spec
 
 	return delivered, s.mapScanError(connCtx, ctx, scanner.Err())
+}
+
+// redactURLError replaces the events URL in a *url.Error with its redacted form:
+// the URL carries the callback token, which must not reach errors or logs.
+func (s *Service) redactURLError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		urlErr.URL = s.eventsURLRedacted
+	}
+	return err
 }
 
 // mapScanError wraps a scanner read error of the events stream, distinguishing a

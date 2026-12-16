@@ -103,15 +103,17 @@ func (a *APIError) IsEmpty() bool {
 
 // Service is the Arcade client.
 type Service struct {
-	logger           *slog.Logger
-	httpClient       *resty.Client
-	sseClient        *http.Client
-	config           Config
-	broadcastURL     string
-	queryTxURL       string
-	healthURL        string
-	eventsURL        string
-	broadcastHeaders httpx.Headers
+	logger       *slog.Logger
+	httpClient   *resty.Client
+	sseClient    *http.Client
+	config       Config
+	broadcastURL string
+	queryTxURL   string
+	healthURL    string
+	eventsURL    string
+	// eventsURLRedacted is eventsURL with the callback token masked, for errors and logs.
+	eventsURLRedacted string
+	broadcastHeaders  httpx.Headers
 	// sseReadWatchdogTimeout is the read-liveness watchdog of the SSE stream:
 	// when no line is read for this long the connection is dropped and redialed.
 	// Defaults to readWatchdogTimeout; overridable in tests.
@@ -136,9 +138,9 @@ func New(logger *slog.Logger, httpClient *resty.Client, config Config) *Service 
 		SetHeaders(headers).
 		SetLogger(logging.RestyAdapter(logger)).
 		SetDebug(logging.IsDebug(logger)).
-		// debug request logs dump every header: never let the API key reach the logs.
-		// RequestLog.Header is a copy, so this does not alter the request sent.
-		OnRequestLog(redactAuthorization)
+		// debug request logs dump every header: never let the API key or the callback
+		// token reach the logs. RequestLog.Header is a copy, so this does not alter the request sent.
+		OnRequestLog(redactSecrets)
 
 	broadcastHeaders := httpx.NewHeaders().
 		ContentType().Value("application/octet-stream").
@@ -158,17 +160,30 @@ func New(logger *slog.Logger, httpClient *resty.Client, config Config) *Service 
 		queryTxURL:             config.URL + "/tx/{txID}",
 		healthURL:              config.URL + "/health",
 		eventsURL:              eventsURL(config),
+		eventsURLRedacted:      eventsURL(redactedConfig(config)),
 		broadcastHeaders:       broadcastHeaders,
 		sseReadWatchdogTimeout: readWatchdogTimeout,
 	}
 }
 
-// redactAuthorization masks the Authorization header in resty debug request logs.
-func redactAuthorization(rl *resty.RequestLog) error {
-	if rl.Header.Get("Authorization") != "" {
-		rl.Header.Set("Authorization", "[REDACTED]")
+const redacted = "[REDACTED]"
+
+// redactSecrets masks the Authorization and X-CallbackToken headers in resty debug request logs.
+func redactSecrets(rl *resty.RequestLog) error {
+	for _, header := range []string{"Authorization", "X-CallbackToken"} {
+		if rl.Header.Get(header) != "" {
+			rl.Header.Set(header, redacted)
+		}
 	}
 	return nil
+}
+
+// redactedConfig returns the config with the callback token masked.
+func redactedConfig(config Config) Config {
+	if config.CallbackToken != "" {
+		config.CallbackToken = redacted
+	}
+	return config
 }
 
 // newSSEClient creates an HTTP client for the long-lived SSE stream:

@@ -85,7 +85,7 @@ func classifyBroadcastError(err error, result *wdk.PostedTxID) (shouldReturnErro
 func (woc *WhatsOnChain) enrichWithBlockInfo(ctx context.Context, result *wdk.PostedTxID, txid string) {
 	statuses, err := woc.client.BulkTransactionStatus(ctx, &wocsdk.TxHashes{TxIDs: []string{txid}})
 	if err != nil || len(statuses) == 0 || statuses[0] == nil {
-		woc.logger.WarnContext(ctx, "failed to fetch tx info after successful broadcast", "txid", txid, "error", err)
+		woc.logger.WarnContext(ctx, "failed to fetch tx info after successful broadcast", "txID", txid, "error", err)
 		return
 	}
 

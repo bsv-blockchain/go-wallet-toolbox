@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/eventqueue"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/txutils"
@@ -239,6 +240,9 @@ type broadcastItem struct {
 	// for) expire the wait before a worker ever inspects the item, force-posting
 	// the child out of order.
 	parkedAt time.Time
+	// spanCtx is the span of the request that queued the item, so that the background
+	// post and its logs join that request's trace. Invalid when tracing is off.
+	spanCtx trace.SpanContext
 }
 
 func NewBackgroundBroadcaster(ctx context.Context, parentLogger *slog.Logger, broadcastHandler broadcaster, txBroadcastedChannel chan<- wdk.CurrentTxStatus, sizing Sizing) *BackgroundBroadcaster {
@@ -285,9 +289,9 @@ func (bb *BackgroundBroadcaster) Stop(ctx context.Context) {
 	})
 }
 
-func (bb *BackgroundBroadcaster) Add(beef *transaction.Beef, txIDs []string) (added bool) {
-	bb.logger.InfoContext(bb.ctx, "Adding new beef to delayed broadcast", "txIDs", txIDs)
-	item := broadcastItem{beef: beef, txIDs: txutils.ParentsFirst(beef, txIDs)}
+func (bb *BackgroundBroadcaster) Add(ctx context.Context, beef *transaction.Beef, txIDs []string) (added bool) {
+	bb.logger.InfoContext(ctx, "Adding new beef to delayed broadcast", "txIDs", txIDs)
+	item := broadcastItem{beef: beef, txIDs: txutils.ParentsFirst(beef, txIDs), spanCtx: trace.SpanContextFromContext(ctx)}
 	select {
 	case bb.broadcastChannel <- item:
 		// Only an accepted item is remembered: what overflows to the cron fallback is
@@ -359,14 +363,15 @@ func (bb *BackgroundBroadcaster) process(item broadcastItem) {
 		return
 	}
 
-	if err := bb.broadcast(&item); err != nil {
-		bb.logger.ErrorContext(bb.ctx, "Failed to broadcast transaction", "error", err, "txIDs", item.txIDs)
+	// The per-tx outcome is logged by the broadcast handler, under this context.
+	ctx := trace.ContextWithSpanContext(bb.ctx, item.spanCtx)
+	if err := bb.broadcast(ctx, &item); err != nil {
+		bb.logger.ErrorContext(ctx, "Failed to broadcast transaction", "error", err, "txIDs", item.txIDs)
 		// The failed transactions stay waiting in the database and the send_waiting
 		// cron retries them; their children follow them there.
 		bb.deferChildrenOf(item.txIDs)
 		return
 	}
-	bb.logger.InfoContext(bb.ctx, "Successfully broadcasted transaction", "txIDs", item.txIDs)
 	bb.markPostedAndRelease(item.txIDs)
 }
 
@@ -679,14 +684,14 @@ func (bb *BackgroundBroadcaster) parentWaitLocked(parentID string) time.Duration
 	return bb.sizing.unknownParentWait()
 }
 
-func (bb *BackgroundBroadcaster) broadcast(item *broadcastItem) (err error) {
+func (bb *BackgroundBroadcaster) broadcast(ctx context.Context, item *broadcastItem) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("recovered from panic during broadcast: %v", r)
 		}
 	}()
 
-	results, err := bb.broadcastHandler.BackgroundBroadcast(bb.ctx, item.beef, item.txIDs)
+	results, err := bb.broadcastHandler.BackgroundBroadcast(ctx, item.beef, item.txIDs)
 	if err != nil {
 		return fmt.Errorf("failed to broadcast beef: %w", err)
 	}
