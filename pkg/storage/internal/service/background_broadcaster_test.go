@@ -132,7 +132,7 @@ func TestBackgroundBroadcaster_HappyPath(t *testing.T) {
 
 				txIDs := []string{txSpec.ID().String()}
 
-				added := bb.Add(beef, txIDs)
+				added := bb.Add(t.Context(), beef, txIDs)
 				assert.True(t, added, "item should be added to broadcast channel")
 			}
 
@@ -157,7 +157,7 @@ func TestBackgroundBroadcaster_WhenProducerIsSlowerThanConsumer(t *testing.T) {
 
 		txIDs := []string{txSpec.ID().String()}
 
-		added := bb.Add(beef, txIDs)
+		added := bb.Add(t.Context(), beef, txIDs)
 		assert.True(t, added, "item should be added to broadcast channel")
 
 		time.Sleep(time.Millisecond)
@@ -184,7 +184,7 @@ func TestBackgroundBroadcaster_WhenProducerIsFasterThanConsumer(t *testing.T) {
 		require.NoError(t, err)
 		txIDs := []string{txSpec.ID().String()}
 
-		added := bb.Add(beef, txIDs)
+		added := bb.Add(t.Context(), beef, txIDs)
 		if !added {
 			channelIsFull = true
 			break
@@ -211,7 +211,7 @@ func TestBackgroundBroadcast_StopDuringProcessing(t *testing.T) {
 		require.NoError(t, err)
 		txIDs := []string{txSpec.ID().String()}
 
-		added := bb.Add(beef, txIDs)
+		added := bb.Add(t.Context(), beef, txIDs)
 		assert.True(t, added, "item should be added to broadcast channel")
 	}
 	bb.Stop(context.Background())
@@ -234,7 +234,7 @@ func TestBackgroundBroadcast_BroadcasterReturnsError(t *testing.T) {
 		require.NoError(t, err)
 		txIDs := []string{txSpec.ID().String()}
 
-		added := bb.Add(beef, txIDs)
+		added := bb.Add(t.Context(), beef, txIDs)
 		assert.True(t, added, "item should be added to broadcast channel")
 	}
 
@@ -259,7 +259,7 @@ func TestBackgroundBroadcast_BroadcasterPanics(t *testing.T) {
 		require.NoError(t, err)
 		txIDs := []string{txSpec.ID().String()}
 
-		added := bb.Add(beef, txIDs)
+		added := bb.Add(t.Context(), beef, txIDs)
 		assert.True(t, added, "item should be added to broadcast channel")
 	}
 
@@ -308,7 +308,7 @@ func TestBackgroundBroadcaster_SlowSubscriberMissesNoEvents(t *testing.T) {
 		txID := txSpec.ID().String()
 		sent[txID] = true
 
-		require.True(t, bb.Add(beef, []string{txID}))
+		require.True(t, bb.Add(t.Context(), beef, []string{txID}))
 	}
 
 	// then: the workers were not held back by the full channel
@@ -369,7 +369,7 @@ func TestBackgroundBroadcaster_StopHonoursCallerContextWhileSubscriberIsNotReadi
 			for txSpec := range broadcastItemsGenerator(items) {
 				beef, err := transaction.NewBeefFromTransaction(txSpec.TX())
 				require.NoError(t, err)
-				require.True(t, bb.Add(beef, []string{txSpec.ID().String()}))
+				require.True(t, bb.Add(t.Context(), beef, []string{txSpec.ID().String()}))
 			}
 			mockBroadcast.waitForBroadcastCalls(t, items)
 

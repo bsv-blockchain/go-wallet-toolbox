@@ -262,7 +262,7 @@ func isContextErr(err error) bool {
 
 // broadcastDelayedTransaction broadcasts a single waiting batch and returns its result and error
 // instead of logging them away. A hard failure (broadcastTxs returns an error) is surfaced to the
-// caller so it can be aggregated; per-tx problematic outcomes are left in the returned result.
+// caller so it can be aggregated; per-tx outcomes are logged by broadcastTxs and left in the returned result.
 func (p *process) broadcastDelayedTransaction(ctx context.Context, log *slog.Logger, txIDs []string) (*wdk.ProcessActionResult, error) {
 	log.InfoContext(ctx, "Attempting to broadcast transactions", "txIDs", txIDs)
 
@@ -273,12 +273,6 @@ func (p *process) broadcastDelayedTransaction(ctx context.Context, log *slog.Log
 	result, err := p.broadcastTxs(ctx, txIDs, false, nil, true)
 	if err != nil {
 		return nil, fmt.Errorf("broadcast of waiting batch %v failed: %w", txIDs, err)
-	}
-
-	for _, res := range result.NotDelayedResults {
-		if res.Status != wdk.ReviewActionResultStatusSuccess {
-			log.WarnContext(ctx, "Problematic broadcast result", "txID", res.TxID, "status", res.Status)
-		}
 	}
 
 	return result, nil

@@ -130,8 +130,8 @@ func TestBackgroundBroadcaster_PostsUnconfirmedParentBeforeChild(t *testing.T) {
 	require.NoError(t, err)
 
 	// Worst case: enqueue the child BEFORE the parent.
-	require.True(t, bb.Add(childBeef, []string{childID}))
-	require.True(t, bb.Add(parentBeef, []string{parentID}))
+	require.True(t, bb.Add(t.Context(), childBeef, []string{childID}))
+	require.True(t, bb.Add(t.Context(), parentBeef, []string{parentID}))
 
 	rec.waitFor(t, 2)
 	require.Equal(t, []string{parentID, childID}, rec.snapshot(),
@@ -163,7 +163,7 @@ func TestBackgroundBroadcaster_PostsParentAndChildOfSameBatchWithoutWaiting(t *t
 	require.NoError(t, err)
 
 	// Worst case: the child is named before its parent in the same batch.
-	require.True(t, bb.Add(beef, []string{childID, parentID}))
+	require.True(t, bb.Add(t.Context(), beef, []string{childID, parentID}))
 
 	rec.waitFor(t, 2)
 	require.Equal(t, []string{parentID, childID}, rec.snapshot(),
@@ -206,9 +206,9 @@ func TestBackgroundBroadcaster_ParentWaitDoesNotExpireWhileQueued(t *testing.T) 
 	parentBeef, err := transaction.NewBeefFromTransaction(parent.TX())
 	require.NoError(t, err)
 
-	require.True(t, bb.Add(fillerBeef, []string{filler.ID().String()}))
-	require.True(t, bb.Add(childBeef, []string{child.ID().String()}))
-	require.True(t, bb.Add(parentBeef, []string{parent.ID().String()}))
+	require.True(t, bb.Add(t.Context(), fillerBeef, []string{filler.ID().String()}))
+	require.True(t, bb.Add(t.Context(), childBeef, []string{child.ID().String()}))
+	require.True(t, bb.Add(t.Context(), parentBeef, []string{parent.ID().String()}))
 
 	// Queue for longer than MaxParentWait before the worker gets to the child.
 	time.Sleep(2 * maxParentWait)
@@ -247,7 +247,7 @@ func TestBackgroundBroadcaster_DoesNotWaitForParentAlreadyOut(t *testing.T) {
 	childBeef, err := transaction.NewBeefFromTransaction(child.TX())
 	require.NoError(t, err)
 
-	require.True(t, bb.Add(childBeef, []string{childID}))
+	require.True(t, bb.Add(t.Context(), childBeef, []string{childID}))
 
 	rec.waitFor(t, 1)
 	require.Equal(t, []string{childID}, rec.snapshot())
@@ -275,7 +275,7 @@ func TestBackgroundBroadcaster_DefersChildOfParentLeftToCron(t *testing.T) {
 	childBeef, err := transaction.NewBeefFromTransaction(child.TX())
 	require.NoError(t, err)
 
-	require.True(t, bb.Add(childBeef, []string{child.ID().String()}))
+	require.True(t, bb.Add(t.Context(), childBeef, []string{child.ID().String()}))
 
 	waitForLog(t, logs, "parent wait ran out")
 	require.Empty(t, rec.snapshot(), "the child must not be posted ahead of its parent")
@@ -302,7 +302,7 @@ func TestBackgroundBroadcaster_ReleasesChildWhenParentGoesOutWhileHeld(t *testin
 	childBeef, err := transaction.NewBeefFromTransaction(child.TX())
 	require.NoError(t, err)
 
-	require.True(t, bb.Add(childBeef, []string{child.ID().String()}))
+	require.True(t, bb.Add(t.Context(), childBeef, []string{child.ID().String()}))
 	// The parent, sent by the non-delayed path, is accepted while the child waits.
 	rec.setStatus(parent.ID().String(), wdk.ProvenTxStatusUnmined)
 
@@ -335,8 +335,8 @@ func TestBackgroundBroadcaster_DefersChildrenOfParentWhosePostFailed(t *testing.
 	parentBeef, err := transaction.NewBeefFromTransaction(parent.TX())
 	require.NoError(t, err)
 
-	require.True(t, bb.Add(childBeef, []string{child.ID().String()}))
-	require.True(t, bb.Add(parentBeef, []string{parentID}))
+	require.True(t, bb.Add(t.Context(), childBeef, []string{child.ID().String()}))
+	require.True(t, bb.Add(t.Context(), parentBeef, []string{parentID}))
 
 	waitForLog(t, logs, "parent broadcast failed")
 	require.Empty(t, rec.snapshot(), "the child must not be posted ahead of its parent")
@@ -368,14 +368,14 @@ func TestBackgroundBroadcaster_PostsChildOfForgottenParent(t *testing.T) {
 	childBeef, err := transaction.NewBeefFromTransaction(child.TX())
 	require.NoError(t, err)
 
-	require.True(t, bb.Add(parentBeef, []string{parent.ID().String()}))
+	require.True(t, bb.Add(t.Context(), parentBeef, []string{parent.ID().String()}))
 	rec.waitFor(t, 1)
 	rec.setStatus(parent.ID().String(), wdk.ProvenTxStatusUnmined)
 
 	// Let the sweeper forget the parent.
 	time.Sleep(100 * time.Millisecond)
 
-	require.True(t, bb.Add(childBeef, []string{child.ID().String()}))
+	require.True(t, bb.Add(t.Context(), childBeef, []string{child.ID().String()}))
 	rec.waitFor(t, 2)
 	require.Equal(t,
 		[]string{parent.ID().String(), child.ID().String()},
