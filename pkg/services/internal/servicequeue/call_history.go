@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-softwarelab/common/pkg/is"
 
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/metrics"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 )
 
@@ -37,6 +38,13 @@ func outcomeOf(err error) (outcome string, level slog.Level) {
 	default:
 		return outcomeError, slog.LevelWarn
 	}
+}
+
+// RecordCallMetric counts one call of the method to the service in wallet.services.calls_total,
+// classifying err the same way as the queues do. For callers that bypass the queues.
+func RecordCallMetric(ctx context.Context, method, service string, err error) {
+	outcome, _ := outcomeOf(err)
+	metrics.RecordServiceCall(ctx, method, service, outcome)
 }
 
 func recordResult[R any](h *CallHistory, method string, start time.Time, result *NamedResult[R]) {

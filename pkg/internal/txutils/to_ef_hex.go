@@ -76,7 +76,7 @@ func BindBumpsAndTransactions(beef *transaction.Beef, logger *slog.Logger) {
 				if !ok {
 					// expected when the BEEF is trimmed (txid-only / known-tx stubs / direct sources only)
 					metrics.RecordBumpLeafMissing(context.Background())
-					logger.DebugContext(context.Background(), "got leaf marked as txid in BUMP that is not part of the BEEF", slog.String("txid", element.Hash.String()))
+					logger.DebugContext(context.Background(), "got leaf marked as txid in BUMP that is not part of the BEEF", slog.String("txID", element.Hash.String()))
 					continue
 				}
 				tx.BumpIndex = i

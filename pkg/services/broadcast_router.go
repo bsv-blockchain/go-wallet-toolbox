@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/metrics"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/logging"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/services/internal/arc"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/services/internal/arcade"
@@ -21,6 +22,9 @@ import (
 // defaultMaxBackpressureWait bounds how long the router honors an Arcade
 // Retry-After hint before retrying the primary broadcast.
 const defaultMaxBackpressureWait = 30 * time.Second
+
+// postBEEFMethod is the method name under which broadcast attempts are recorded.
+const postBEEFMethod = "PostBEEF"
 
 // errNoResult reports a broadcastTarget contract violation: post returned a
 // nil result together with a nil error.
@@ -53,7 +57,7 @@ type broadcastRouter struct {
 	history *servicequeue.CallHistory
 }
 
-// post calls the target and records the attempt in the call history.
+// post calls the target and records the attempt in the call history and the services metrics.
 func (r *broadcastRouter) post(ctx context.Context, target broadcastTarget, tx *broadcastTx, txID string) (*wdk.PostedTxID, error) {
 	start := time.Now()
 	posted, err := target.post(ctx, tx, txID)
@@ -61,8 +65,26 @@ func (r *broadcastRouter) post(ctx context.Context, target broadcastTarget, tx *
 	if err == nil && posted == nil {
 		recorded = errNoResult
 	}
-	r.history.Record("PostBEEF", target.name, start, recorded)
+	r.history.Record(postBEEFMethod, target.name, start, recorded)
+	servicequeue.RecordCallMetric(ctx, postBEEFMethod, target.name, recorded)
+	metrics.RecordBroadcastAttempt(ctx, target.name, broadcastOutcome(posted, recorded), time.Since(start))
 	return posted, err
+}
+
+// broadcastOutcome classifies one broadcast attempt into a bounded metric label: the
+// tx-level result when the service answered, else the kind of transport failure.
+func broadcastOutcome(posted *wdk.PostedTxID, err error) string {
+	var backpressure *arcade.BackpressureError
+	switch {
+	case err == nil:
+		return string(posted.Result)
+	case errors.As(err, &backpressure):
+		return "backpressure"
+	case isContextError(err):
+		return "canceled"
+	default:
+		return "transport_error"
+	}
 }
 
 // newBroadcastRouter assembles the router with Arcade as the primary and the
@@ -121,7 +143,8 @@ func newBroadcastRouter(
 // slice: when nothing can be attempted (circuit open, no failovers configured)
 // a final error result for the primary is returned instead.
 func (r *broadcastRouter) broadcast(ctx context.Context, tx *broadcastTx, txID string) []*wdk.PostFromBEEFServiceResult {
-	if !r.breaker.Allow() {
+	if !r.breaker.Allow(ctx) {
+		r.recordFailover(ctx, metrics.FailoverReasonCircuitOpen)
 		r.logger.WarnContext(
 			ctx, "primary broadcaster circuit is open, failing over",
 			slog.String("txID", txID),
@@ -134,7 +157,16 @@ func (r *broadcastRouter) broadcast(ctx context.Context, tx *broadcastTx, txID s
 	if done {
 		return results
 	}
+	r.recordFailover(ctx, metrics.FailoverReasonPrimaryFailed)
 	return r.runFailovers(ctx, tx, txID, results)
+}
+
+// recordFailover counts a broadcast routed away from the primary. Without failover
+// targets nothing is routed away, so nothing is counted.
+func (r *broadcastRouter) recordFailover(ctx context.Context, reason string) {
+	if len(r.failovers) > 0 {
+		metrics.RecordBroadcastFailover(ctx, reason)
+	}
 }
 
 // tryPrimary attempts the primary broadcaster, handling a single backpressure retry.
@@ -162,7 +194,7 @@ func (r *broadcastRouter) tryPrimary(ctx context.Context, tx *broadcastTx, txID 
 	}
 
 	if err == nil {
-		r.breaker.RecordSuccess()
+		r.breaker.RecordSuccess(ctx)
 		return []*wdk.PostFromBEEFServiceResult{targetResult(r.primary.name, posted)}, true
 	}
 
@@ -180,7 +212,7 @@ func (r *broadcastRouter) tryPrimary(ctx context.Context, tx *broadcastTx, txID 
 	}
 
 	// transport failure (or repeated backpressure): count it and fail over
-	r.breaker.RecordFailure()
+	r.breaker.RecordFailure(ctx)
 	r.logger.WarnContext(
 		ctx, "primary broadcaster failed, failing over",
 		slog.String("txID", txID),
@@ -218,6 +250,11 @@ func (r *broadcastRouter) runFailovers(ctx context.Context, tx *broadcastTx, txI
 			err = errNoResult
 		}
 		if err == nil {
+			r.logger.InfoContext(
+				ctx, "failover broadcaster succeeded",
+				slog.String("txID", txID),
+				slog.String("service", target.name),
+			)
 			return append(partialResults, targetResult(target.name, posted))
 		}
 		r.logger.WarnContext(

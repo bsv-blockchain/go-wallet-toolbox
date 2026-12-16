@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"go.opentelemetry.io/otel/metric"
@@ -55,4 +56,39 @@ func RecordChainReorg(ctx context.Context, depth uint32) {
 	if chainReorgDepth != nil {
 		chainReorgDepth.Record(ctx, int64(depth))
 	}
+}
+
+// InitChainCounters exports the reorg counter at zero, so an alert can tell
+// "no reorgs" from a missing series before the first reorg.
+func InitChainCounters(ctx context.Context) {
+	ensureChainInstruments()
+	if chainReorgs != nil {
+		chainReorgs.Add(ctx, 0)
+	}
+}
+
+// RegisterChainTipAgeGauge registers the tip age gauge backed by tipAge, which
+// reports the seconds since the latest tip's block timestamp, or ok=false while no
+// tip is known. It returns an unregister func.
+func RegisterChainTipAgeGauge(tipAge func() (seconds int64, ok bool)) (func(), error) {
+	meter := telemetry.MeterProvider().Meter(chainMeterName)
+
+	gauge, err := meter.Int64ObservableGauge("wallet.chain.tip_age_seconds",
+		metric.WithUnit("s"),
+		metric.WithDescription("Seconds since the block timestamp of the latest chaintracks tip; a growing value means headers lag behind the chain"))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create chain.tip_age_seconds gauge: %w", err)
+	}
+
+	registration, err := meter.RegisterCallback(func(_ context.Context, observer metric.Observer) error {
+		if seconds, ok := tipAge(); ok {
+			observer.ObserveInt64(gauge, seconds)
+		}
+		return nil
+	}, gauge)
+	if err != nil {
+		return nil, fmt.Errorf("failed to register chain tip age gauge callback: %w", err)
+	}
+
+	return func() { _ = registration.Unregister() }, nil
 }

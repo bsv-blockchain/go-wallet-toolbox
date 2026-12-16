@@ -92,7 +92,7 @@ func New(logger *slog.Logger, cfg Config) *CircuitBreaker {
 // (or half-open with no recorded result), true once per ProbeInterval window - i.e. it
 // returns true and transitions to half-open if ProbeInterval has elapsed since opening
 // or since the last trial, else false.
-func (cb *CircuitBreaker) Allow() bool {
+func (cb *CircuitBreaker) Allow(ctx context.Context) bool {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 
@@ -102,7 +102,7 @@ func (cb *CircuitBreaker) Allow() bool {
 	case StateOpen, StateHalfOpen:
 		now := cb.cfg.Clock()
 		if now.Sub(cb.lastTrialAt) >= cb.cfg.ProbeInterval {
-			cb.transitionTo(StateHalfOpen)
+			cb.transitionTo(ctx, StateHalfOpen)
 			cb.lastTrialAt = now
 			return true
 		}
@@ -116,18 +116,18 @@ func (cb *CircuitBreaker) Allow() bool {
 // Note that an in-flight call that began before the circuit opened can close it on
 // completion without going through a half-open trial - this is intentional: a fresh
 // success is at least as strong a health signal as a trial would provide.
-func (cb *CircuitBreaker) RecordSuccess() {
+func (cb *CircuitBreaker) RecordSuccess(ctx context.Context) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 
 	cb.consecutiveFailures = 0
-	cb.transitionTo(StateClosed)
+	cb.transitionTo(ctx, StateClosed)
 }
 
 // RecordFailure increments the consecutive failure count and opens the circuit once the
 // failure threshold is reached. A failure recorded while half-open reopens the circuit
 // and restarts the trial window from this moment.
-func (cb *CircuitBreaker) RecordFailure() {
+func (cb *CircuitBreaker) RecordFailure(ctx context.Context) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 
@@ -136,11 +136,11 @@ func (cb *CircuitBreaker) RecordFailure() {
 	switch cb.state {
 	case StateClosed:
 		if cb.consecutiveFailures >= cb.cfg.FailureThreshold {
-			cb.transitionTo(StateOpen)
+			cb.transitionTo(ctx, StateOpen)
 			cb.lastTrialAt = cb.cfg.Clock()
 		}
 	case StateHalfOpen:
-		cb.transitionTo(StateOpen)
+		cb.transitionTo(ctx, StateOpen)
 		cb.lastTrialAt = cb.cfg.Clock()
 	case StateOpen:
 		// Already open: keep the current trial window.
@@ -176,19 +176,24 @@ func (cb *CircuitBreaker) StartHealthProbe(ctx context.Context) {
 			}
 			if cb.cfg.Probe(ctx) {
 				cb.logger.InfoContext(ctx, "health probe succeeded, closing circuit")
-				cb.RecordSuccess()
+				cb.RecordSuccess(ctx)
 			}
 		}
 	}
 }
 
-// transitionTo changes the state and logs the transition. Callers must hold cb.mu.
-func (cb *CircuitBreaker) transitionTo(state State) {
+// transitionTo changes the state and logs the transition; opening is logged at warn.
+// Callers must hold cb.mu.
+func (cb *CircuitBreaker) transitionTo(ctx context.Context, state State) {
 	if cb.state == state {
 		return
 	}
-	cb.logger.Info(
-		"circuit breaker state change",
+	level := slog.LevelInfo
+	if state == StateOpen {
+		level = slog.LevelWarn
+	}
+	cb.logger.Log(
+		ctx, level, "circuit breaker state change",
 		slog.String("from", cb.state.String()),
 		slog.String("to", state.String()),
 	)

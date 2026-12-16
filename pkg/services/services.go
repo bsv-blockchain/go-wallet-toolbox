@@ -21,6 +21,7 @@ import (
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/cachestore"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/metrics"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/txutils"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/services/chaintracksclient"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/services/internal/arc"
@@ -540,6 +541,16 @@ func (s *WalletServices) logActiveServices() {
 func (s *WalletServices) StartBackgroundServices(ctx context.Context) error {
 	if s.broadcastRouter != nil {
 		go s.broadcastRouter.breaker.StartHealthProbe(ctx)
+
+		metrics.InitBroadcastCounters(ctx)
+		breaker := s.broadcastRouter.breaker
+		unregister, err := metrics.RegisterCircuitStateGauge(s.broadcastRouter.primary.name, func() int64 {
+			return int64(breaker.State())
+		})
+		if err != nil {
+			return fmt.Errorf("failed to register circuit state gauge: %w", err)
+		}
+		context.AfterFunc(ctx, unregister)
 	}
 
 	return s.StartChaintracks(ctx)

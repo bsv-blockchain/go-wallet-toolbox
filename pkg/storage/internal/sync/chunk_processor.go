@@ -224,7 +224,7 @@ func (p *ChunkProcessor) upsertBasket(chunkBasket *wdk.TableOutputBasket) error 
 }
 
 func (p *ChunkProcessor) upsertProvenTxReqs(chunkProvenTxReq *wdk.TableProvenTxReq) error {
-	p.logger.DebugContext(p.ctx, "upserting proven tx req", slog.String("txid", chunkProvenTxReq.TxID))
+	p.logger.DebugContext(p.ctx, "upserting proven tx req", slog.String("txID", chunkProvenTxReq.TxID))
 
 	historyNotes, err := p.getHistoryNotes(chunkProvenTxReq.TxID, chunkProvenTxReq.History)
 	if err != nil {
@@ -286,7 +286,7 @@ func (p *ChunkProcessor) getHistoryNotes(txID, encoded string) ([]*pkgentity.TxH
 }
 
 func (p *ChunkProcessor) upsertProvenTx(chunkProvenTx *wdk.TableProvenTx) error {
-	p.logger.DebugContext(p.ctx, "upserting proven tx", slog.String("txid", chunkProvenTx.TxID))
+	p.logger.DebugContext(p.ctx, "upserting proven tx", slog.String("txID", chunkProvenTx.TxID))
 
 	isNew, knownTxNumID, err := p.repo.UpsertKnownTxForSync(p.ctx, &pkgentity.KnownTx{
 		CreatedAt:   chunkProvenTx.CreatedAt,
@@ -362,7 +362,7 @@ func (p *ChunkProcessor) upsertOutput(chunkOutput *wdk.TableOutput) error {
 		return fmt.Errorf("chunk output user ID %d does not match chunk user ID %d", chunkOutput.UserID, p.chunk.User.UserID)
 	}
 
-	p.logger.DebugContext(p.ctx, "upserting output", logging.Number("txid", chunkOutput.TransactionID), logging.Number("vout", chunkOutput.Vout))
+	p.logger.DebugContext(p.ctx, "upserting output", logging.Number("transactionID", chunkOutput.TransactionID), logging.Number("vout", chunkOutput.Vout))
 
 	var basketName *string
 	if chunkOutput.BasketID != nil {

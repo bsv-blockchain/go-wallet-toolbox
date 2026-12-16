@@ -320,7 +320,7 @@ func (s *Server) consumeTxBroadcasted(ctx context.Context) {
 		s.logger.InfoContext(
 			ctx,
 			"tx broadcasted",
-			slog.String("tx_id", msg.TxID),
+			slog.String("txID", msg.TxID),
 			slog.String("reference", msg.Reference),
 			slog.String("status", msg.Status.String()),
 		)
@@ -329,7 +329,7 @@ func (s *Server) consumeTxBroadcasted(ctx context.Context) {
 			s.logger.ErrorContext(
 				ctx,
 				"tx broadcast error",
-				slog.String("tx_id", msg.TxID),
+				slog.String("txID", msg.TxID),
 				slog.Any("error", msg.Error.Errors),
 			)
 		}
@@ -341,7 +341,7 @@ func (s *Server) consumeTxProven(ctx context.Context) {
 		s.logger.InfoContext(
 			ctx,
 			"tx proven",
-			slog.String("tx_id", msg.TxID),
+			slog.String("txID", msg.TxID),
 			slog.String("status", msg.Status.String()),
 		)
 	}
