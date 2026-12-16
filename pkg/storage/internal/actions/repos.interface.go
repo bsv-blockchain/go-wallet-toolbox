@@ -63,9 +63,11 @@ type KnownTxRepo interface {
 	FindKnownTxStatuses(ctx context.Context, txIDs ...string) (map[string]wdk.ProvenTxReqStatus, error)
 	UpdateBroadcasterStatus(ctx context.Context, txID string, status wdk.StandardizedTxStatus) error
 	FindKnownTxIDsByStatuses(ctx context.Context, txStatus []wdk.ProvenTxReqStatus, opts ...queryopts.Options) ([]*entity.KnownTxForStatusSync, error)
-	// FindKnownTxIDsReadyForStatusSync skips reorged txs whose proof was cleared less than
-	// reorgReproveDelay ago (zero disables the delay).
-	FindKnownTxIDsReadyForStatusSync(ctx context.Context, txStatus []wdk.ProvenTxReqStatus, reorgReproveDelay time.Duration, broadcastBefore *time.Time, opts ...queryopts.Options) ([]*entity.KnownTxForStatusSync, error)
+	// FindKnownTxIDsReadyForStatusSync returns up to limit txs due for a status sync (0 = no
+	// limit), oldest first (created_at, then tx_id), starting past the after cursor (nil = from
+	// the start). It skips reorged txs whose proof was cleared less than reorgReproveDelay ago
+	// (zero disables the delay).
+	FindKnownTxIDsReadyForStatusSync(ctx context.Context, txStatus []wdk.ProvenTxReqStatus, reorgReproveDelay time.Duration, broadcastBefore *time.Time, after *entity.KnownTxSyncCursor, limit int) ([]*entity.KnownTxForStatusSync, error)
 	FindKnownTxIDsByStatusesNeedingFailureReview(ctx context.Context, txStatus []wdk.ProvenTxReqStatus, limit int) ([]*entity.KnownTxForStatusSync, error)
 	GetBEEFForTxID(ctx context.Context, txID string, opts ...entity.GetBEEFOption) (*transaction.Beef, error)
 	UpdateKnownTxAsMined(ctx context.Context, provenTxAsMined *entity.KnownTxAsMined) error

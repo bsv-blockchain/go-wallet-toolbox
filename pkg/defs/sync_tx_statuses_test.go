@@ -8,6 +8,30 @@ import (
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
 )
 
+func TestEffectiveMaxTxsPerRun(t *testing.T) {
+	tests := map[string]struct {
+		configured uint
+		expected   uint
+	}{
+		"unset uses the default":          {configured: 0, expected: defs.DefaultMaxTxsPerRun},
+		"configured value is used":        {configured: 250, expected: 250},
+		"a value above the default stays": {configured: 5000, expected: 5000},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg := defs.DefaultSynchronizeTxStatuses()
+			cfg.MaxTxsPerRun = test.configured
+
+			require.Equal(t, test.expected, cfg.EffectiveMaxTxsPerRun())
+		})
+	}
+}
+
+func TestDefaultSynchronizeTxStatusesCapsTheRun(t *testing.T) {
+	require.Equal(t, defs.DefaultMaxTxsPerRun, defs.DefaultSynchronizeTxStatuses().MaxTxsPerRun)
+}
+
 func TestEffectiveProofCheckAfterBlocks(t *testing.T) {
 	tests := map[string]struct {
 		configured uint

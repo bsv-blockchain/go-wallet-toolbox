@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/database/models"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/entity"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
@@ -98,7 +99,7 @@ func TestDoSynchronizeTxStatuses_ProvesMinedTx(t *testing.T) {
 		Reference:   "ref-a",
 		BlockHeight: 850_001,
 		BlockHash:   "hash-a",
-		MerkleRoot:  "root-a",
+		MerkleRoot:  syncRootOf("a"),
 		MerklePath:  mined.MerklePath,
 		Labels:      []string{"label-a"},
 	}}, statuses)
@@ -109,9 +110,47 @@ func TestDoSynchronizeTxStatuses_ProvesMinedTx(t *testing.T) {
 	assert.Equal(t, "a", stored.TxID)
 	assert.Equal(t, uint32(850_001), stored.BlockHeight)
 	assert.Equal(t, "hash-a", stored.BlockHash)
-	assert.Equal(t, "root-a", stored.MerkleRoot)
+	assert.Equal(t, syncRootOf("a"), stored.MerkleRoot)
 	assert.Equal(t, mined.MerklePath.Bytes(), stored.MerklePath)
 	assert.Len(t, stored.Notes, 2)
+}
+
+// A proof is only as good as its block: a block that lost a reorg still has a valid-looking
+// merkle path (and a provider may keep reporting it), but its txs are not on the chain.
+func TestDoSynchronizeTxStatuses_RejectsProofsFromBlocksOffTheMainChain(t *testing.T) {
+	// given: one tx mined on the main chain, one only in an orphaned block
+	f := newSyncFixture(t)
+	f.givenCandidates("a", "b")
+	f.givenMined("a", 850_001)
+	f.givenMinedInOrphanedBlock("b", 850_001)
+
+	// when:
+	statuses, err := f.run(t.Context())
+
+	// then: only the main-chain proof is stored and reported
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a"}, syncTxIDs(statuses))
+	assert.Equal(t, []string{"a"}, f.knownTx.minedTxIDs())
+
+	// and: the orphaned tx counts a failed attempt, so it is requeued for rebroadcast in time
+	assert.Equal(t, [][]string{{"b"}}, f.knownTx.attemptBumps)
+}
+
+func TestDoSynchronizeTxStatuses_AFailedMainChainCheckStoresNoProof(t *testing.T) {
+	// given: the main-chain check cannot be made
+	f := newSyncFixture(t)
+	f.givenCandidates("a")
+	f.givenMined("a", 850_001)
+	f.services.rootErr = errSyncBoom
+
+	// when:
+	statuses, err := f.run(t.Context())
+
+	// then: the run goes on without storing an unchecked proof
+	require.NoError(t, err)
+	assert.Empty(t, statuses)
+	assert.Empty(t, f.knownTx.minedTxIDs())
+	assert.Equal(t, [][]string{{"a"}}, f.knownTx.attemptBumps)
 }
 
 func TestDoSynchronizeTxStatuses_RunsStepsInOrder(t *testing.T) {
@@ -221,7 +260,7 @@ func TestDoSynchronizeTxStatuses_AppliesProofTimeouts(t *testing.T) {
 
 	// and: its updates follow the proven txs, with reference and labels but no proof
 	assert.Equal(t, []wdk.TxSynchronizedStatus{
-		{TxID: "a", Status: wdk.ProvenTxStatusCompleted, Reference: "ref-a", BlockHeight: 850_001, BlockHash: "hash-a", MerkleRoot: "root-a", MerklePath: f.services.merkle["a"].result.MerklePath, Labels: []string{"label-a"}},
+		{TxID: "a", Status: wdk.ProvenTxStatusCompleted, Reference: "ref-a", BlockHeight: 850_001, BlockHash: "hash-a", MerkleRoot: syncRootOf("a"), MerklePath: f.services.merkle["a"].result.MerklePath, Labels: []string{"label-a"}},
 		{TxID: "c", Status: wdk.ProvenTxStatusUnsent, Reference: "ref-c", Labels: []string{"label-c"}},
 	}, statuses)
 }
@@ -242,54 +281,351 @@ func TestDoSynchronizeTxStatuses_AlwaysCountsAttemptsEvenWhenNoneFailed(t *testi
 }
 
 func TestDoSynchronizeTxStatuses_PagesThroughCandidates(t *testing.T) {
-	page := func(from, to int) []*entity.KnownTxForStatusSync {
-		txs := make([]*entity.KnownTxForStatusSync, 0, to-from)
-		for i := from; i < to; i++ {
-			txs = append(txs, syncCandidate("tx"+strconv.Itoa(i)))
-		}
-		return txs
-	}
-
 	t.Run("stops at the first page that is not full", func(t *testing.T) {
-		// given: two full pages and a short one
+		// given: a cap above the backlog, and two full pages and a short one
 		f := newSyncFixture(t)
+		f.givenMaxTxsPerRun(5 * syncTxStatusesPerPage)
 		f.knownTx.candidatePages = func(call int) []*entity.KnownTxForStatusSync {
 			switch call {
 			case 0:
-				return page(0, syncTxStatusesPerPage)
+				return syncCandidatePage(0, syncTxStatusesPerPage)
 			case 1:
-				return page(syncTxStatusesPerPage, 2*syncTxStatusesPerPage)
+				return syncCandidatePage(syncTxStatusesPerPage, 2*syncTxStatusesPerPage)
 			default:
-				return page(2*syncTxStatusesPerPage, 2*syncTxStatusesPerPage+3)
+				return syncCandidatePage(2*syncTxStatusesPerPage, 2*syncTxStatusesPerPage+3)
 			}
 		}
 
 		// when:
-		_, err := f.run(t.Context())
+		_, next, err := f.runFrom(t.Context(), nil)
 
 		// then: all pages reach the depth filter in one call
 		require.NoError(t, err)
 		assert.Equal(t, 3, f.knownTx.findCalls)
 		require.Len(t, f.services.statusCalls, 1)
 		assert.Len(t, f.services.statusCalls[0], 2*syncTxStatusesPerPage+3)
+
+		// and: each page continues after the last tx of the one before
+		assert.Equal(t, []*entity.KnownTxSyncCursor{
+			nil,
+			syncCandidateAt("tx"+strconv.Itoa(syncTxStatusesPerPage-1), syncTxStatusesPerPage-1).CursorOf(),
+			syncCandidateAt("tx"+strconv.Itoa(2*syncTxStatusesPerPage-1), 2*syncTxStatusesPerPage-1).CursorOf(),
+		}, f.knownTx.findAfters)
+
+		// and: the backlog is exhausted, so the pass is over
+		assert.Nil(t, next)
 	})
 
-	t.Run("stops after the maximum number of pages", func(t *testing.T) {
-		// given: the repo never runs out of full pages
+	t.Run("an empty last page ends the backlog", func(t *testing.T) {
+		// given: exactly one full page
 		f := newSyncFixture(t)
+		f.givenMaxTxsPerRun(5 * syncTxStatusesPerPage)
 		f.knownTx.candidatePages = func(call int) []*entity.KnownTxForStatusSync {
-			return page(call*syncTxStatusesPerPage, (call+1)*syncTxStatusesPerPage)
+			if call == 0 {
+				return syncCandidatePage(0, syncTxStatusesPerPage)
+			}
+			return nil
 		}
 
 		// when:
-		_, err := f.run(t.Context())
+		_, next, err := f.runFrom(t.Context(), nil)
 
 		// then:
 		require.NoError(t, err)
-		assert.Equal(t, syncTxStatusMaxPages, f.knownTx.findCalls)
-		require.Len(t, f.services.statusCalls, 1)
-		assert.Len(t, f.services.statusCalls[0], syncTxStatusMaxPages*syncTxStatusesPerPage)
+		assert.Equal(t, 2, f.knownTx.findCalls)
+		assert.Nil(t, next)
 	})
+
+	t.Run("a run continues from the cursor it is given", func(t *testing.T) {
+		// given:
+		f := newSyncFixture(t)
+		f.givenCandidates("a")
+		cursor := syncCandidateAt("tx41", 41).CursorOf()
+
+		// when:
+		_, _, err := f.runFrom(t.Context(), cursor)
+
+		// then:
+		require.NoError(t, err)
+		require.NotEmpty(t, f.knownTx.findAfters)
+		assert.Equal(t, cursor, f.knownTx.findAfters[0])
+	})
+}
+
+// A run must fit its time budget (the task interval, ~1 minute). Before the cap a run took up to
+// 10,000 txs: the network lookups used up the budget and the run committed nothing, every minute.
+func TestDoSynchronizeTxStatuses_CapsCandidatesPerRun(t *testing.T) {
+	tests := map[string]struct {
+		maxTxs     uint
+		wantLimits []int
+	}{
+		"a cap below one page takes a single short page": {
+			maxTxs:     5,
+			wantLimits: []int{5},
+		},
+		"a cap spanning pages cuts the last page to fit": {
+			maxTxs:     2*syncTxStatusesPerPage + 500,
+			wantLimits: []int{syncTxStatusesPerPage, syncTxStatusesPerPage, 500},
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			// given: a backlog larger than the cap
+			f := newSyncFixture(t)
+			f.givenMaxTxsPerRun(test.maxTxs)
+			f.givenEndlessCandidates()
+
+			// when:
+			_, next, err := f.runFrom(t.Context(), nil)
+
+			// then: only the cap reaches the network
+			require.NoError(t, err)
+			require.Len(t, f.services.statusCalls, 1)
+			assert.Len(t, f.services.statusCalls[0], int(test.maxTxs))
+
+			// and: no page asks for more than what is left of the cap
+			assert.Equal(t, test.wantLimits, f.knownTx.findLimits)
+
+			// and: the next run continues after the last tx this run took
+			last := int(test.maxTxs) - 1
+			assert.Equal(t, syncCandidateAt("tx"+strconv.Itoa(last), last).CursorOf(), next)
+		})
+	}
+}
+
+func TestDoSynchronizeTxStatuses_DefaultCap(t *testing.T) {
+	// given: no cap configured
+	f := newSyncFixture(t)
+	f.givenMaxTxsPerRun(0)
+	f.givenEndlessCandidates()
+
+	// when:
+	_, next, err := f.runFrom(t.Context(), nil)
+
+	// then: the default cap applies
+	require.NoError(t, err)
+	require.Len(t, f.services.statusCalls, 1)
+	assert.Len(t, f.services.statusCalls[0], int(defs.DefaultMaxTxsPerRun))
+	assert.NotNil(t, next)
+}
+
+// A slow network must not turn every run into a timeout that commits nothing: the run stops
+// starting lookups when most of its budget is spent and finishes normally with what it has.
+func TestDoSynchronizeTxStatuses_StopsStartingLookupsWhenTheBudgetIsSpent(t *testing.T) {
+	// given: four provable txs and a budget that runs out after the second lookup
+	f := newSyncFixture(t)
+	f.givenCandidates("a", "b", "c", "d")
+	f.givenMined("a", 850_001)
+	f.givenMined("b", 850_002)
+	f.givenConfirmedButUnprovable("c", syncMerkleReply{err: wdk.ErrNotFoundError})
+	f.givenMined("d", 850_004)
+	f.givenRunBudgetSpentAfter(2)
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	// when:
+	statuses, err := f.run(ctx)
+
+	// then: the run ends normally with the txs it got to
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "b"}, syncTxIDs(statuses))
+	assert.NotContains(t, f.rec.snapshot(), "merkle:c")
+
+	// and: the txs it never looked up are not counted as failed attempts
+	require.Len(t, f.knownTx.attemptBumps, 1)
+	assert.Empty(t, f.knownTx.attemptBumps[0])
+
+	// and: the steps after proving still run
+	assert.Len(t, f.knownTx.timeoutArgs, 1)
+	assert.Equal(t, 1, f.knownTx.reviewCalls)
+}
+
+func TestDoSynchronizeTxStatuses_NoDeadlineMeansNoBudgetLimit(t *testing.T) {
+	// given: a clock far in the future, but a context without a deadline
+	f := newSyncFixture(t)
+	f.givenCandidates("a", "b")
+	f.givenMined("a", 850_001)
+	f.givenMined("b", 850_002)
+	f.givenRunBudgetSpentAfter(0)
+
+	// when:
+	statuses, err := f.run(t.Context())
+
+	// then: every tx is proven
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "b"}, syncTxIDs(statuses))
+}
+
+func TestDoSynchronizeTxStatuses_ProvesConcurrently(t *testing.T) {
+	// given: four provable txs, proven four at a time, each lookup waiting for the others
+	f := newSyncFixture(t)
+	txIDs := []string{"a", "b", "c", "d"}
+	f.givenCandidates(txIDs...)
+	f.givenMined("a", 850_001)
+	f.givenMined("b", 850_002)
+	f.givenMined("c", 850_003)
+	f.givenMined("d", 850_004)
+	allOverlapped := f.givenMerkleLookupsWaitForEachOther(len(txIDs))
+
+	// when:
+	statuses, err := f.run(t.Context())
+
+	// then: the lookups overlapped
+	assert.True(t, allOverlapped(), "merkle path lookups ran one at a time")
+
+	// and: every tx is proven, reported in candidate order
+	require.NoError(t, err)
+	assert.Equal(t, txIDs, syncTxIDs(statuses))
+	assert.Equal(t, txIDs, f.knownTx.minedTxIDs())
+}
+
+func TestDoSynchronizeTxStatuses_ConcurrentProofErrorKeepsTheOtherProvenStatuses(t *testing.T) {
+	// given: three txs proven at once, the middle one fails to store its proof
+	f := newSyncFixture(t)
+	f.givenCandidates("a", "b", "c")
+	f.givenMined("a", 850_001)
+	f.givenMined("b", 850_002)
+	f.givenMined("c", 850_003)
+	f.knownTx.minedErrFor["b"] = errSyncBoom
+	allOverlapped := f.givenMerkleLookupsWaitForEachOther(3)
+
+	// when:
+	statuses, err := f.run(t.Context())
+
+	// then: all three were in flight when "b" failed
+	assert.True(t, allOverlapped())
+
+	// and: the error is reported with the txs that were committed as mined
+	require.ErrorIs(t, err, errSyncBoom)
+	require.ErrorContains(t, err, "failed to update proven txs as mined")
+	assert.Equal(t, []string{"a", "c"}, syncTxIDs(statuses))
+	assert.Equal(t, []string{"a", "c"}, f.knownTx.minedTxIDs())
+
+	// and: nothing after the proving runs
+	assert.Empty(t, f.knownTx.attemptBumps)
+}
+
+func TestSynchronizeTxStatusesInternal_PassOverTheBacklog(t *testing.T) {
+	t.Run("a run that reaches the end of the backlog closes the pass and marks the block", func(t *testing.T) {
+		// given:
+		f := newSyncFixture(t)
+		f.givenCandidates("a")
+
+		// when:
+		_, err := f.runOnBlock(t.Context())
+
+		// then:
+		require.NoError(t, err)
+		assert.True(t, f.blockMarkedChecked())
+		assert.Nil(t, f.storedPassCursor(t))
+	})
+
+	t.Run("a run stopped by the cap stores where it stopped and leaves the block unchecked", func(t *testing.T) {
+		// given:
+		f := newSyncFixture(t)
+		f.givenMaxTxsPerRun(5)
+		f.givenEndlessCandidates()
+
+		// when:
+		_, err := f.runOnBlock(t.Context())
+
+		// then:
+		require.NoError(t, err)
+		assert.False(t, f.blockMarkedChecked())
+		assert.Equal(t, syncCandidateAt("tx4", 4).CursorOf(), f.storedPassCursor(t))
+	})
+
+	t.Run("an open pass continues even on a block already checked", func(t *testing.T) {
+		// given: the block was checked, and a later pass stopped at the cap
+		f := newSyncFixture(t)
+		f.givenCandidates("a")
+		f.givenBlockAlreadyChecked(t)
+		cursor := syncCandidateAt("tx4", 4).CursorOf()
+		f.givenPassInProgress(t, cursor)
+
+		// when:
+		_, err := f.runOnBlock(t.Context())
+
+		// then: the run was not skipped and started from the cursor
+		require.NoError(t, err)
+		require.NotEmpty(t, f.knownTx.findAfters)
+		assert.Equal(t, cursor, f.knownTx.findAfters[0])
+
+		// and: having reached the end, it closed the pass
+		assert.Nil(t, f.storedPassCursor(t))
+	})
+
+	t.Run("without an open pass a checked block is skipped", func(t *testing.T) {
+		// given:
+		f := newSyncFixture(t)
+		f.givenCandidates("a")
+		f.givenBlockAlreadyChecked(t)
+
+		// when:
+		_, err := f.runOnBlock(t.Context())
+
+		// then:
+		require.NoError(t, err)
+		assert.Zero(t, f.knownTx.findCalls)
+	})
+
+	t.Run("a failed run keeps the pass where it was", func(t *testing.T) {
+		// given: an open pass and a run that fails
+		f := newSyncFixture(t)
+		cursor := syncCandidateAt("tx4", 4).CursorOf()
+		f.givenPassInProgress(t, cursor)
+		f.knownTx.findErr = errSyncBoom
+
+		// when:
+		_, err := f.runOnBlock(t.Context())
+
+		// then:
+		require.ErrorIs(t, err, errSyncBoom)
+		assert.Equal(t, cursor, f.storedPassCursor(t))
+		assert.False(t, f.blockMarkedChecked())
+	})
+}
+
+// Each tx is looked at once per pass, never more than once per block: a pass longer than the
+// cap does not revisit the oldest txs every minute (no head-of-line starvation, and failed
+// attempts keep counting per block, not per run).
+func TestSynchronizeTxStatusesInternal_APassVisitsEachTxOnce(t *testing.T) {
+	// given: a backlog of 8 with a cap of 3; the repo follows the cursor like the database
+	f := newSyncFixture(t)
+	f.givenMaxTxsPerRun(3)
+	backlog := syncCandidatePage(0, 8)
+	f.knownTx.candidatePages = nil
+	f.knownTx.candidatePagesAfter = func(after *entity.KnownTxSyncCursor) []*entity.KnownTxForStatusSync {
+		for i, tx := range backlog {
+			if after == nil {
+				return backlog
+			}
+			if tx.TxID == after.TxID {
+				return backlog[i+1:]
+			}
+		}
+		return nil
+	}
+
+	// when: runs follow each other on the same block until the pass closes
+	for range 3 {
+		_, err := f.runOnBlock(t.Context())
+		require.NoError(t, err)
+	}
+
+	// then: the three runs took the backlog in order, each tx once
+	require.Len(t, f.services.statusCalls, 3)
+	assert.Equal(t, []string{"tx0", "tx1", "tx2"}, f.services.statusCalls[0])
+	assert.Equal(t, []string{"tx3", "tx4", "tx5"}, f.services.statusCalls[1])
+	assert.Equal(t, []string{"tx6", "tx7"}, f.services.statusCalls[2])
+
+	// and: the pass is closed and the block marked, so the next run waits for the next block
+	assert.Nil(t, f.storedPassCursor(t))
+	assert.True(t, f.blockMarkedChecked())
+	_, err := f.runOnBlock(t.Context())
+	require.NoError(t, err)
+	assert.Len(t, f.services.statusCalls, 3)
 }
 
 func TestDoSynchronizeTxStatuses_ErrorsBeforeAnyTxIsProvenReturnNothing(t *testing.T) {

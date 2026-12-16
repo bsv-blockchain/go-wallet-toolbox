@@ -10,6 +10,7 @@ import (
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/database/models"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/dbretry"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/entity"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/repo"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/testabilities/dbfixtures"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
@@ -129,7 +130,7 @@ func TestFindKnownTxIDsReadyForStatusSyncCutoff(t *testing.T) {
 	}).Error)
 
 	// when:
-	rows, err := repos.FindKnownTxIDsReadyForStatusSync(t.Context(), []wdk.ProvenTxReqStatus{wdk.ProvenTxStatusUnmined}, 0, &cutoff)
+	rows, err := repos.FindKnownTxIDsReadyForStatusSync(t.Context(), []wdk.ProvenTxReqStatus{wdk.ProvenTxStatusUnmined}, 0, &cutoff, nil, 0)
 	require.NoError(t, err)
 
 	// then: the tx posted after the cutoff still waits; the others are overdue.
@@ -138,4 +139,66 @@ func TestFindKnownTxIDsReadyForStatusSyncCutoff(t *testing.T) {
 		txIDs = append(txIDs, row.TxID)
 	}
 	assert.ElementsMatch(t, []string{postedBefore, neverPosted}, txIDs)
+}
+
+func TestFindKnownTxIDsReadyForStatusSyncKeyset(t *testing.T) {
+	// given: unmined txs, two of them created at the same instant
+	db, cleanup := dbfixtures.TestDatabase(t)
+	defer cleanup()
+
+	repos := repo.NewSQLRepositories(db.DB, dbretry.NoRetry())
+
+	t0 := time.Now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
+	t1 := t0.Add(time.Minute)
+	t2 := t1.Add(time.Minute)
+
+	const (
+		oldest  = "1111111111111111111111111111111111111111111111111111111111111111"
+		tiedLow = "2222222222222222222222222222222222222222222222222222222222222222"
+		tiedHi  = "3333333333333333333333333333333333333333333333333333333333333333"
+		newest  = "4444444444444444444444444444444444444444444444444444444444444444"
+	)
+	require.NoError(t, db.DB.Create(&[]models.KnownTx{
+		{TxID: newest, Status: wdk.ProvenTxStatusUnmined, CreatedAt: t2},
+		{TxID: tiedHi, Status: wdk.ProvenTxStatusUnmined, CreatedAt: t1},
+		{TxID: oldest, Status: wdk.ProvenTxStatusUnmined, CreatedAt: t0},
+		{TxID: tiedLow, Status: wdk.ProvenTxStatusUnmined, CreatedAt: t1},
+	}).Error)
+	statuses := []wdk.ProvenTxReqStatus{wdk.ProvenTxStatusUnmined}
+
+	txIDsOf := func(rows []*entity.KnownTxForStatusSync) []string {
+		txIDs := make([]string, 0, len(rows))
+		for _, row := range rows {
+			txIDs = append(txIDs, row.TxID)
+		}
+		return txIDs
+	}
+
+	t.Run("from the start: oldest first, tx_id breaks ties, the limit applies", func(t *testing.T) {
+		// when:
+		rows, err := repos.FindKnownTxIDsReadyForStatusSync(t.Context(), statuses, 0, nil, nil, 3)
+
+		// then:
+		require.NoError(t, err)
+		assert.Equal(t, []string{oldest, tiedLow, tiedHi}, txIDsOf(rows))
+
+		// and: each row carries the position the next page continues from
+		require.Len(t, rows, 3)
+		assert.WithinDuration(t, t1, rows[2].CreatedAt, time.Millisecond)
+	})
+
+	t.Run("after a cursor: only the rows past it, including the other half of a tie", func(t *testing.T) {
+		// given: a cursor on the lower tx of the tie
+		first, err := repos.FindKnownTxIDsReadyForStatusSync(t.Context(), statuses, 0, nil, nil, 2)
+		require.NoError(t, err)
+		require.Equal(t, []string{oldest, tiedLow}, txIDsOf(first))
+		cursor := &entity.KnownTxSyncCursor{CreatedAt: first[1].CreatedAt, TxID: first[1].TxID}
+
+		// when:
+		rows, err := repos.FindKnownTxIDsReadyForStatusSync(t.Context(), statuses, 0, nil, cursor, 10)
+
+		// then:
+		require.NoError(t, err)
+		assert.Equal(t, []string{tiedHi, newest}, txIDsOf(rows))
+	})
 }
