@@ -136,6 +136,85 @@ func TestDoSynchronizeTxStatuses_RejectsProofsFromBlocksOffTheMainChain(t *testi
 	assert.Equal(t, [][]string{{"b"}}, f.knownTx.attemptBumps)
 }
 
+// Lookups already running when the run's time is up must not take the run's bookkeeping down
+// with them: a lookup the run had to cut off is not an attempt, and the rest is still saved.
+func TestDoSynchronizeTxStatuses_ALookupCutOffAtTheDeadlineKeepsTheRunsBookkeeping(t *testing.T) {
+	// given: four txs proved at once; the lookup of "b" never returns by itself
+	f := newSyncFixture(t)
+	f.sync.proofConcurrency = 4
+	f.givenCandidates("a", "b", "c", "d")
+	f.givenConfirmedButUnprovable("a", syncMerkleReply{err: wdk.ErrNotFoundError})
+	f.givenLookupHangs("b")
+	f.givenConfirmedButUnprovable("c", syncMerkleReply{err: wdk.ErrNotFoundError})
+	f.givenMined("d", 850_004)
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	// when:
+	statuses, next, err := f.runFrom(ctx, nil)
+
+	// then: the run ends normally, with the proof it found
+	require.NoError(t, err)
+	assert.Equal(t, []string{"d"}, syncTxIDs(statuses))
+
+	// and: the finished lookup before the cut-off one counts its attempt; the cut-off one and
+	// those after it do not, since the next run checks them again
+	assert.Equal(t, [][]string{{"a"}}, f.knownTx.attemptBumps)
+
+	// and: the next run continues with the cut-off tx
+	assert.Equal(t, syncCandidateAt("a", 0).CursorOf(), next)
+
+	// and: the steps after proving still run
+	assert.Len(t, f.knownTx.timeoutArgs, 1)
+	assert.Equal(t, 1, f.knownTx.reviewCalls)
+}
+
+// Every tx of a block has the same merkle root, and the chain's answer for it does not change
+// within a run, so one run asks once per block.
+func TestDoSynchronizeTxStatuses_ChecksEachBlockRootOncePerRun(t *testing.T) {
+	// given: four txs proven in the same orphaned block
+	f := newSyncFixture(t)
+	f.givenCandidatesOnEveryRun("a", "b", "c", "d")
+	root := f.givenMinedTogether(850_001, "a", "b", "c", "d")
+	f.services.orphanedRoots[root] = true
+
+	// when:
+	statuses, err := f.run(t.Context())
+
+	// then: none is stored, all four count an attempt
+	require.NoError(t, err)
+	assert.Empty(t, statuses)
+	assert.Equal(t, [][]string{{"a", "b", "c", "d"}}, f.knownTx.attemptBumps)
+
+	// and: the root was checked once
+	assert.Equal(t, 1, f.services.rootCallCount())
+
+	// when: the next run
+	_, err = f.run(t.Context())
+
+	// then: it asks again, since a "no" may only mean the chain tracker was behind
+	require.NoError(t, err)
+	assert.Equal(t, 2, f.services.rootCallCount())
+}
+
+func TestDoSynchronizeTxStatuses_RejectsAProofWhoseHeaderDoesNotMatchItsPath(t *testing.T) {
+	// given: the provider labels the proof with another height than its merkle path has
+	f := newSyncFixture(t)
+	f.givenCandidates("a")
+	f.givenMined("a", 850_001)
+	f.services.merkle["a"].result.BlockHeader.Height = 850_002
+
+	// when:
+	statuses, err := f.run(t.Context())
+
+	// then: nothing is stored and the attempt is counted
+	require.NoError(t, err)
+	assert.Empty(t, statuses)
+	assert.Empty(t, f.knownTx.minedTxIDs())
+	assert.Equal(t, [][]string{{"a"}}, f.knownTx.attemptBumps)
+}
+
 func TestDoSynchronizeTxStatuses_AFailedMainChainCheckStoresNoProof(t *testing.T) {
 	// given: the main-chain check cannot be made
 	f := newSyncFixture(t)

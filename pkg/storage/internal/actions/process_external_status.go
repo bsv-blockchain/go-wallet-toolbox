@@ -310,7 +310,7 @@ func (p *process) merklePathFromServices(ctx context.Context, txID string) (*tra
 		return nil, nil, nil
 	}
 
-	merkleRoot, onMainChain, err := mainChainRoot(ctx, p.services, txID, merkleResult)
+	header, onMainChain, err := mainChainHeader(ctx, p.services, txID, merkleResult)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -318,17 +318,13 @@ func (p *process) merklePathFromServices(ctx context.Context, txID string) (*tra
 		p.logger.WarnContext(
 			ctx, "Ignoring a fetched proof for an externally mined tx from a block that is not on the main chain - leaving the tx to the polling safety net",
 			slog.String("txID", txID),
-			slog.Uint64("blockHeight", uint64(merkleResult.MerklePath.BlockHeight)),
-			slog.String("blockHash", merkleResult.BlockHeader.Hash),
+			slog.Uint64("blockHeight", uint64(header.Height)),
+			slog.String("blockHash", header.Hash),
 		)
 		return nil, nil, nil
 	}
 
-	return merkleResult.MerklePath, &wdk.MerklePathBlockHeader{
-		Height:     merkleResult.BlockHeader.Height,
-		Hash:       merkleResult.BlockHeader.Hash,
-		MerkleRoot: merkleRoot,
-	}, nil
+	return merkleResult.MerklePath, header, nil
 }
 
 // advanceToBroadcastedFromExternalEvent advances an in-flight (unsent/sending) transaction

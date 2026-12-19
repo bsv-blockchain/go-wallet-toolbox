@@ -253,13 +253,28 @@ type syncServices struct {
 	// rootErr makes the main-chain check itself fail.
 	orphanedRoots map[string]bool
 	rootErr       error
+
+	// hangs holds the txs whose merkle path lookup only returns once its ctx is done.
+	hangs map[string]bool
+
+	rootMu    sync.Mutex
+	rootCalls int
 }
 
 func (s *syncServices) IsValidRootForHeight(_ context.Context, root *chainhash.Hash, _ uint32) (bool, error) {
+	s.rootMu.Lock()
+	s.rootCalls++
+	s.rootMu.Unlock()
 	if s.rootErr != nil {
 		return false, s.rootErr
 	}
 	return !s.orphanedRoots[root.String()], nil
+}
+
+func (s *syncServices) rootCallCount() int {
+	s.rootMu.Lock()
+	defer s.rootMu.Unlock()
+	return s.rootCalls
 }
 
 func (s *syncServices) GetStatusForTxIDs(_ context.Context, txIDs []string) (*wdk.GetStatusForTxIDsResult, error) {
@@ -271,10 +286,14 @@ func (s *syncServices) GetStatusForTxIDs(_ context.Context, txIDs []string) (*wd
 	return &wdk.GetStatusForTxIDsResult{Status: wdk.GetStatusSuccess, Results: s.details}, nil
 }
 
-func (s *syncServices) MerklePath(_ context.Context, txID string) (*wdk.MerklePathResult, error) {
+func (s *syncServices) MerklePath(ctx context.Context, txID string) (*wdk.MerklePathResult, error) {
 	s.rec.record("merkle:" + txID)
 	if s.onMerklePath != nil {
 		s.onMerklePath(txID)
+	}
+	if s.hangs[txID] {
+		<-ctx.Done()
+		return nil, fmt.Errorf("merkle path lookup for %s: %w", txID, ctx.Err())
 	}
 	reply, ok := s.merkle[txID]
 	if !ok {
@@ -335,7 +354,7 @@ func newSyncFixture(t *testing.T) *syncFixture {
 		idsErrFor:  map[string]error{},
 	}
 	outputs := &syncOutputRepo{}
-	services := &syncServices{rec: rec, merkle: map[string]syncMerkleReply{}, orphanedRoots: map[string]bool{}}
+	services := &syncServices{rec: rec, merkle: map[string]syncMerkleReply{}, orphanedRoots: map[string]bool{}, hangs: map[string]bool{}}
 	// A recent no-send check keeps the statuses to the plain statusesReadyToSync.
 	kv := &syncKeyValueRepo{data: map[string][]byte{noSendLastCheck: []byte(time.Now().Format(time.RFC3339))}}
 	uow := &syncUow{providers: syncProviders{txRepo: txRepo, outputRepo: outputs}}
@@ -374,6 +393,20 @@ func (f *syncFixture) givenCandidates(txIDs ...string) {
 	}
 }
 
+// givenCandidatesOnEveryRun is givenCandidates for every run, not only the first one.
+func (f *syncFixture) givenCandidatesOnEveryRun(txIDs ...string) {
+	txs := make([]*entity.KnownTxForStatusSync, 0, len(txIDs))
+	for i, txID := range txIDs {
+		txs = append(txs, syncCandidateAt(txID, i))
+	}
+	f.knownTx.candidatePagesAfter = func(after *entity.KnownTxSyncCursor) []*entity.KnownTxForStatusSync {
+		if after == nil {
+			return txs
+		}
+		return nil
+	}
+}
+
 // givenMined makes the network report the tx deep enough and serve its merkle path, and gives
 // the tx two transaction rows, a reference and a label.
 func (f *syncFixture) givenMined(txID string, height uint32) {
@@ -391,6 +424,38 @@ func (f *syncFixture) givenMined(txID string, height uint32) {
 func (f *syncFixture) givenMinedInOrphanedBlock(txID string, height uint32) {
 	f.givenMined(txID, height)
 	f.services.orphanedRoots[syncRootOf(txID)] = true
+}
+
+// givenMinedTogether is givenMined for txs in one block: their proofs share a merkle root.
+// It returns that root. Pass an even number of txs: a one-level path has no sibling for an odd
+// last leaf.
+func (f *syncFixture) givenMinedTogether(height uint32, txIDs ...string) (root string) {
+	isTxID := true
+	leaves := make([]*transaction.PathElement, 0, len(txIDs))
+	for i, txID := range txIDs {
+		leaves = append(leaves, &transaction.PathElement{Offset: uint64(i), Txid: &isTxID, Hash: syncTxHash(txID)})
+	}
+	path := transaction.NewMerklePath(height, [][]*transaction.PathElement{leaves})
+	root, err := path.ComputeRootHex(&txIDs[0])
+	if err != nil {
+		panic(err)
+	}
+	for _, txID := range txIDs {
+		f.givenMined(txID, height)
+		f.services.merkle[txID] = syncMerkleReply{result: &wdk.MerklePathResult{
+			Name:        "test",
+			MerklePath:  path,
+			BlockHeader: &wdk.MerklePathBlockHeader{Height: height, Hash: "hash-block", MerkleRoot: root},
+		}}
+	}
+	return root
+}
+
+// givenLookupHangs makes the tx due for a proof, but its merkle path lookup only returns once
+// the lookup is cancelled.
+func (f *syncFixture) givenLookupHangs(txID string) {
+	f.givenConfirmedButUnprovable(txID, syncMerkleReply{err: wdk.ErrNotFoundError})
+	f.services.hangs[txID] = true
 }
 
 // givenConfirmedButUnprovable makes the network report the tx deep enough, with the given
