@@ -256,6 +256,9 @@ type syncServices struct {
 
 	// hangs holds the txs whose merkle path lookup only returns once its ctx is done.
 	hangs map[string]bool
+	// hangsAfterNotFound holds the hanging txs whose error then also carries a not-found, as when
+	// one provider answered "not found" before the next one was cut off.
+	hangsAfterNotFound map[string]bool
 
 	rootMu    sync.Mutex
 	rootCalls int
@@ -293,6 +296,9 @@ func (s *syncServices) MerklePath(ctx context.Context, txID string) (*wdk.Merkle
 	}
 	if s.hangs[txID] {
 		<-ctx.Done()
+		if s.hangsAfterNotFound[txID] {
+			return nil, fmt.Errorf("merkle path lookup for %s: %w", txID, errors.Join(wdk.ErrNotFoundError, ctx.Err()))
+		}
 		return nil, fmt.Errorf("merkle path lookup for %s: %w", txID, ctx.Err())
 	}
 	reply, ok := s.merkle[txID]
@@ -354,7 +360,7 @@ func newSyncFixture(t *testing.T) *syncFixture {
 		idsErrFor:  map[string]error{},
 	}
 	outputs := &syncOutputRepo{}
-	services := &syncServices{rec: rec, merkle: map[string]syncMerkleReply{}, orphanedRoots: map[string]bool{}, hangs: map[string]bool{}}
+	services := &syncServices{rec: rec, merkle: map[string]syncMerkleReply{}, orphanedRoots: map[string]bool{}, hangs: map[string]bool{}, hangsAfterNotFound: map[string]bool{}}
 	// A recent no-send check keeps the statuses to the plain statusesReadyToSync.
 	kv := &syncKeyValueRepo{data: map[string][]byte{noSendLastCheck: []byte(time.Now().Format(time.RFC3339))}}
 	uow := &syncUow{providers: syncProviders{txRepo: txRepo, outputRepo: outputs}}
@@ -456,6 +462,13 @@ func (f *syncFixture) givenMinedTogether(height uint32, txIDs ...string) (root s
 func (f *syncFixture) givenLookupHangs(txID string) {
 	f.givenConfirmedButUnprovable(txID, syncMerkleReply{err: wdk.ErrNotFoundError})
 	f.services.hangs[txID] = true
+}
+
+// givenLookupHangsAfterANotFound is givenLookupHangs, but the cancelled lookup's error also
+// carries a not-found from a provider asked before the one that hung.
+func (f *syncFixture) givenLookupHangsAfterANotFound(txID string) {
+	f.givenLookupHangs(txID)
+	f.services.hangsAfterNotFound[txID] = true
 }
 
 // givenConfirmedButUnprovable makes the network report the tx deep enough, with the given

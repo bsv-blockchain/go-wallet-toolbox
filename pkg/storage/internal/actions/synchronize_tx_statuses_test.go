@@ -170,6 +170,28 @@ func TestDoSynchronizeTxStatuses_ALookupCutOffAtTheDeadlineKeepsTheRunsBookkeepi
 	assert.Equal(t, 1, f.knownTx.reviewCalls)
 }
 
+// The services join the errors of the providers they tried: a "not found" from an earlier
+// provider must not turn a lookup the run cut off into a failed attempt.
+func TestDoSynchronizeTxStatuses_ACutOffLookupIsNotFoundOnlyByItsOwnAnswer(t *testing.T) {
+	// given: the lookup of "b" hangs after another provider said it does not know the tx
+	f := newSyncFixture(t)
+	f.sync.proofConcurrency = 2
+	f.givenCandidates("a", "b")
+	f.givenConfirmedButUnprovable("a", syncMerkleReply{err: wdk.ErrNotFoundError})
+	f.givenLookupHangsAfterANotFound("b")
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	// when:
+	_, next, err := f.runFrom(ctx, nil)
+
+	// then: "b" is left to the next run, not counted as a failed attempt
+	require.NoError(t, err)
+	assert.Equal(t, [][]string{{"a"}}, f.knownTx.attemptBumps)
+	assert.Equal(t, syncCandidateAt("a", 0).CursorOf(), next)
+}
+
 // Every tx of a block has the same merkle root, and the chain's answer for it does not change
 // within a run, so one run asks once per block.
 func TestDoSynchronizeTxStatuses_ChecksEachBlockRootOncePerRun(t *testing.T) {

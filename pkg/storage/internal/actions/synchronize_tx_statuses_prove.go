@@ -190,7 +190,9 @@ func (s *synchronizeTxStatuses) proveTx(ctx context.Context, run *proofRun, txTo
 	s.logger.DebugContext(ctx, "synchronizing", slog.String("txID", txToSync.TxID), slog.Uint64("attempts", txToSync.Attempts))
 
 	merkleResult, err := s.services.MerklePath(run.lookupCtx, txToSync.TxID)
-	if err != nil && !errors.Is(err, wdk.ErrNotFoundError) {
+	// The services try one provider after another and join their errors: a not-found from one
+	// provider says nothing when a later one was cut off, so a cut-off lookup is never "not found".
+	if err != nil && (!errors.Is(err, wdk.ErrNotFoundError) || run.lookupCtx.Err() != nil) {
 		return s.lookupFailed(ctx, run, txToSync, "failed to get merkle path for transaction", err)
 	}
 
