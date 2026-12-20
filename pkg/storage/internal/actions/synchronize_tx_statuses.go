@@ -557,8 +557,8 @@ func cursorBefore(txs []*entity.KnownTxForStatusSync, txID string, runStart *ent
 // counts a failed attempt for the rest and applies the proof timeouts.
 // firstUnstarted names the first tx the run had no time left to look up ("" when it got to
 // all of them).
-func (s *synchronizeTxStatuses) syncCandidates(ctx context.Context, heightForCheck uint, statuses []wdk.ProvenTxReqStatus, txsToSync []*entity.KnownTxForStatusSync) (_ []wdk.TxSynchronizedStatus, firstUnstarted string, _ error) {
-	txsToSync, absentTxIDs, err := s.filterTxsByConfirmationDepth(ctx, txsToSync)
+func (s *synchronizeTxStatuses) syncCandidates(ctx context.Context, heightForCheck uint, statuses []wdk.ProvenTxReqStatus, candidates []*entity.KnownTxForStatusSync) (_ []wdk.TxSynchronizedStatus, firstUnstarted string, _ error) {
+	txsToSync, absentTxIDs, err := s.filterTxsByConfirmationDepth(ctx, candidates)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to filter txs by confirmation depth: %w", err)
 	}
@@ -592,7 +592,8 @@ func (s *synchronizeTxStatuses) syncCandidates(ctx context.Context, heightForChe
 	// Count network-NOT_FOUND txs as failed attempts too: they can never be found by the
 	// MerklePath poll, and without a growing attempts counter ApplyProofTimeouts would
 	// never requeue or terminally fail them (the "rejected but wedged in-flight" bug).
-	failedAttempts = append(failedAttempts, absentTxIDs...)
+	// Only those before where the run stopped: the next run checks the rest again.
+	failedAttempts = append(failedAttempts, txIDsBefore(candidates, absentTxIDs, firstUnstarted)...)
 
 	timeoutStatuses, err := s.applyAttemptsAndTimeouts(ctx, failedAttempts, statuses, lookups)
 	if err != nil {
@@ -605,6 +606,21 @@ func (s *synchronizeTxStatuses) syncCandidates(ctx context.Context, heightForChe
 	}
 
 	return txStatuses, firstUnstarted, nil
+}
+
+// txIDsBefore keeps the txIDs that come before stopAt in the candidates' order, or all of them
+// when stopAt is "" (the run got to every candidate). The next run starts again at stopAt, so
+// counting an attempt for a tx after it would count that tx twice in one pass.
+func txIDsBefore(candidates []*entity.KnownTxForStatusSync, txIDs []string, stopAt string) []string {
+	stop := stdslices.IndexFunc(candidates, func(tx *entity.KnownTxForStatusSync) bool { return tx.TxID == stopAt })
+	if stopAt == "" || stop < 0 || len(txIDs) == 0 {
+		return txIDs
+	}
+	before := make(map[string]bool, stop)
+	for _, tx := range candidates[:stop] {
+		before[tx.TxID] = true
+	}
+	return slices.Filter(txIDs, func(txID string) bool { return before[txID] })
 }
 
 // findTxsReadyForSync pages through the txs due for a proof check past the after cursor, oldest

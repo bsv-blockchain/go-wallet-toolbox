@@ -301,6 +301,33 @@ func TestDoSynchronizeTxStatuses_AbsentTxsAreCountedAsFailedAttempts(t *testing.
 	assert.Equal(t, [][]string{{"b", "a"}}, f.txRepo.referenceLookups)
 }
 
+// A run that stops early leaves the candidates from its stop on to the next run of the same
+// pass, so the absent ones among them must not count an attempt now as well as then.
+func TestDoSynchronizeTxStatuses_AbsentTxsAfterTheStopAreLeftToTheNextRun(t *testing.T) {
+	// given: absent txs before and after the point where the budget runs out
+	f := newSyncFixture(t)
+	f.givenCandidates("a", "b", "c", "d")
+	f.givenAbsent("a")
+	f.givenMined("b", 850_001)
+	f.givenMined("c", 850_002)
+	f.givenAbsent("d")
+	f.givenRunBudgetSpentAfter(1)
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	// when:
+	statuses, next, err := f.runFrom(ctx, nil)
+
+	// then: the run stops after the first lookup and continues with "c" next time
+	require.NoError(t, err)
+	assert.Equal(t, []string{"b"}, syncTxIDs(statuses))
+	assert.Equal(t, syncCandidateAt("b", 1).CursorOf(), next)
+
+	// and: only the absent tx before the stop counts an attempt; "d" is counted by the next run
+	assert.Equal(t, [][]string{{"a"}}, f.knownTx.attemptBumps)
+}
+
 func TestDoSynchronizeTxStatuses_OnlyAbsentTxsStillGetAttemptsAndTimeouts(t *testing.T) {
 	// given: every candidate is unknown to the network
 	f := newSyncFixture(t)
