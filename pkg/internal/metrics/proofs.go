@@ -15,6 +15,8 @@ const (
 	ProofCheckFound    = "found"
 	ProofCheckNotFound = "not_found"
 	ProofCheckError    = "error"
+	// ProofCheckOffMainChain is a proof whose block is not on the main chain (e.g. it lost a reorg).
+	ProofCheckOffMainChain = "off_main_chain"
 )
 
 // Sources of an applied merkle proof.

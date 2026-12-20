@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	stdslices "slices"
@@ -17,21 +16,19 @@ import (
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/metrics"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/entity"
-	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/history"
-	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/queryopts"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/logging"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/tracing"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 )
 
 const (
-	syncTxStatusMaxPages          = 10
 	syncTxStatusesPerPage         = 1000
 	reviewKnownTxStatusesMaxPages = 10
 	reviewKnownTxStatusesPerPage  = 1000
 	lastBlockKey                  = "synchronize_tx_statuses_last_block"
 	noSendLastCheck               = "synchronize_tx_statuses_last_check_no_send"
 	newestBlocksKey               = "synchronize_tx_statuses_newest_blocks"
+	passCursorKey                 = "synchronize_tx_statuses_pass_cursor"
 )
 
 var statusesReadyToSync = []wdk.ProvenTxReqStatus{
@@ -62,6 +59,12 @@ type synchronizeTxStatuses struct {
 	// was cleared at least this long ago. Zero re-proves them on the next run.
 	reorgReproveDelay time.Duration
 	uow               UnitOfWork
+	// proofConcurrency is how many merkle path lookups one run keeps in flight.
+	proofConcurrency int
+	// storeLock serializes storing proofs: concurrent writers gain nothing on SQLite and can
+	// starve other writers waiting on its lock; the network lookups stay concurrent.
+	storeLock sync.Mutex
+	now       func() time.Time
 }
 
 func newSynchronizeTxStatuses(
@@ -86,6 +89,7 @@ func newSynchronizeTxStatuses(
 	logger.InfoContext(context.Background(), "proof polling configured",
 		slog.Uint64("proofCheckAfterBlocks", uint64(proofCheckAfterBlocks)),
 		slog.Bool("sseProofs", sseProofs),
+		slog.Uint64("maxTxsPerRun", uint64(syncTxStatusesConfig.EffectiveMaxTxsPerRun())),
 	)
 
 	return &synchronizeTxStatuses{
@@ -100,6 +104,8 @@ func newSynchronizeTxStatuses(
 		checkNoSendDuration:   time.Duration(must.ConvertToInt64FromUnsigned(syncTxStatusesConfig.CheckNoSendPeriodHours)) * time.Hour,
 		reorgReproveDelay:     reorgReproveDelay,
 		uow:                   uow,
+		proofConcurrency:      syncProofConcurrency,
+		now:                   time.Now,
 	}
 }
 
@@ -310,6 +316,36 @@ func (s *synchronizeTxStatuses) setLastBlock(ctx context.Context, height uint, h
 	return nil
 }
 
+// getPassCursor returns where the open pass over the backlog continues, or nil when no pass
+// is open.
+func (s *synchronizeTxStatuses) getPassCursor(ctx context.Context) (*entity.KnownTxSyncCursor, error) {
+	obj, ok, err := s.keyValueRepo.Get(ctx, passCursorKey)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get pass cursor: %w", err)
+	}
+	if !ok {
+		return nil, nil
+	}
+
+	var cursor *entity.KnownTxSyncCursor
+	if err := json.Unmarshal(obj, &cursor); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal pass cursor: %w", err)
+	}
+	return cursor, nil
+}
+
+// setPassCursor stores where the open pass continues; nil closes the pass.
+func (s *synchronizeTxStatuses) setPassCursor(ctx context.Context, cursor *entity.KnownTxSyncCursor) error {
+	data, err := json.Marshal(cursor)
+	if err != nil {
+		return fmt.Errorf("failed to marshal pass cursor: %w", err)
+	}
+	if err := s.keyValueRepo.Set(ctx, passCursorKey, data); err != nil {
+		return fmt.Errorf("failed to set pass cursor: %w", err)
+	}
+	return nil
+}
+
 // filterTxsByConfirmationDepth filters transactions to only those that have at least BlocksDelay confirmations.
 // This prevents unnecessary MerklePath calls for transactions that are not yet sufficiently confirmed.
 // If the status service is unavailable, it returns empty results to skip synchronization.
@@ -388,6 +424,14 @@ func (s *synchronizeTxStatuses) filterTxsByConfirmationDepth(ctx context.Context
 	return filtered, absentTxIDs, nil
 }
 
+// synchronizeTxStatusesInternal runs one step of a pass over the backlog of overdue txs.
+//
+// A pass walks the backlog oldest first, at most MaxTxsPerRun txs per run, each run continuing
+// from the cursor the previous one stored. While a pass is open, a run happens every task
+// interval; once a run reaches the end of the backlog, the pass closes and the block is marked
+// as checked, so the next pass waits for a new block. Each tx is thus checked once per pass and
+// never more than once per block, however large the backlog: max_attempts keeps counting blocks,
+// and the oldest txs cannot hold back the younger ones.
 func (s *synchronizeTxStatuses) synchronizeTxStatusesInternal(ctx context.Context, heightForCheck uint, hashForCheck string) ([]wdk.TxSynchronizedStatus, error) {
 	lockAcquired := s.lock.TryLock()
 	if !lockAcquired {
@@ -396,23 +440,32 @@ func (s *synchronizeTxStatuses) synchronizeTxStatusesInternal(ctx context.Contex
 	}
 	defer s.lock.Unlock()
 
-	// check if already processed this block
-	lastBlock, ok, err := s.getLastBlock(ctx)
+	passCursor, err := s.getPassCursor(ctx)
 	if err != nil {
-		s.logger.WarnContext(ctx, "failed to check if already checked for this block", slog.Any("err", err))
-		// We still want to proceed with the synchronization, so we log the error and continue
-	} else if ok && lastBlock.BlockHeight == heightForCheck && lastBlock.BlockHash == hashForCheck {
-		s.logger.DebugContext(ctx, "already checked for this block, skipping",
-			slog.Uint64("height", uint64(heightForCheck)),
-			slog.String("hash", hashForCheck))
+		s.logger.WarnContext(ctx, "failed to read the pass cursor, starting a new pass", slog.Any("err", err))
+		passCursor = nil
+	}
+
+	if passCursor == nil && s.blockAlreadyChecked(ctx, heightForCheck, hashForCheck) {
 		return nil, nil
 	}
 
-	txStatuses, err := s.doSynchronizeTxStatuses(ctx, heightForCheck)
+	txStatuses, next, err := s.doSynchronizeTxStatuses(ctx, heightForCheck, passCursor)
 	if err != nil {
-		// Partial results are committed and must still be published; the block is not marked
-		// as checked, so the next run retries the rest.
+		// Partial results are committed and must still be published; the pass cursor and the
+		// block stay as they were, so the next run retries the rest.
 		return txStatuses, err
+	}
+
+	if err := s.setPassCursor(ctx, next); err != nil {
+		return txStatuses, fmt.Errorf("successfully synchronized tx statuses, but failed to store the pass cursor: %w", err)
+	}
+
+	if next != nil {
+		s.logger.InfoContext(ctx, "transaction status backlog exceeds one run, continuing on the next run",
+			logging.Number("maxTxsPerRun", s.syncTxStatusesConfig.EffectiveMaxTxsPerRun()),
+			logging.Number("height", heightForCheck))
+		return txStatuses, nil
 	}
 
 	// Save block info after successful completion (only if we have valid height and hash)
@@ -425,41 +478,94 @@ func (s *synchronizeTxStatuses) synchronizeTxStatusesInternal(ctx context.Contex
 	return txStatuses, nil
 }
 
-func (s *synchronizeTxStatuses) doSynchronizeTxStatuses(ctx context.Context, heightForCheck uint) ([]wdk.TxSynchronizedStatus, error) {
+// blockAlreadyChecked reports whether a pass already finished on this block.
+func (s *synchronizeTxStatuses) blockAlreadyChecked(ctx context.Context, heightForCheck uint, hashForCheck string) bool {
+	lastBlock, ok, err := s.getLastBlock(ctx)
+	if err != nil {
+		// We still want to proceed with the synchronization, so we log the error and continue
+		s.logger.WarnContext(ctx, "failed to check if already checked for this block", slog.Any("err", err))
+		return false
+	}
+	if ok && lastBlock.BlockHeight == heightForCheck && lastBlock.BlockHash == hashForCheck {
+		s.logger.DebugContext(ctx, "already checked for this block, skipping",
+			slog.Uint64("height", uint64(heightForCheck)),
+			slog.String("hash", hashForCheck))
+		return true
+	}
+	return false
+}
+
+// doSynchronizeTxStatuses runs one proof check over at most MaxTxsPerRun overdue txs past the
+// after cursor (nil = from the start of the backlog). It returns where the next run continues,
+// or nil when this run reached the end of the backlog.
+func (s *synchronizeTxStatuses) doSynchronizeTxStatuses(ctx context.Context, heightForCheck uint, after *entity.KnownTxSyncCursor) (_ []wdk.TxSynchronizedStatus, next *entity.KnownTxSyncCursor, _ error) {
 	statuses, err := s.getStatusesReadyToSync(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get statuses ready to sync: %w", err)
+		return nil, nil, fmt.Errorf("failed to get statuses ready to sync: %w", err)
 	}
 
 	cutoff, ok, err := s.proofCheckCutoff(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get proof check cutoff: %w", err)
+		return nil, nil, fmt.Errorf("failed to get proof check cutoff: %w", err)
 	}
 	if !ok {
 		metrics.RecordOverdueProofTxs(ctx, 0)
 		logging.Trace(ctx, s.logger, "not enough blocks seen yet for a manual proof check", slog.Any("height", heightForCheck))
-		return s.finishWithoutSync(ctx)
+		return nil, nil, s.finishWithoutSync(ctx)
 	}
 
-	txsToSync, err := s.findTxsReadyForSync(ctx, statuses, cutoff)
+	txsToSync, reachedEnd, err := s.findTxsReadyForSync(ctx, statuses, cutoff, after)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if len(txsToSync) == 0 {
 		logging.Trace(ctx, s.logger, "no transactions need synchronization", slog.Any("height", heightForCheck))
-		return s.finishWithoutSync(ctx)
+		return nil, nil, s.finishWithoutSync(ctx)
 	}
 
-	var absentTxIDs []string
-	txsToSync, absentTxIDs, err = s.filterTxsByConfirmationDepth(ctx, txsToSync)
+	txStatuses, firstUnstarted, err := s.syncCandidates(ctx, heightForCheck, statuses, txsToSync)
 	if err != nil {
-		return nil, fmt.Errorf("failed to filter txs by confirmation depth: %w", err)
+		return txStatuses, nil, err
+	}
+
+	switch {
+	case firstUnstarted != "":
+		// The time budget ran out: the next run starts with the first tx this one never looked up.
+		next = cursorBefore(txsToSync, firstUnstarted, after)
+	case !reachedEnd:
+		next = txsToSync[len(txsToSync)-1].CursorOf()
+	}
+	return txStatuses, next, nil
+}
+
+// cursorBefore returns the cursor from which a page starts with the given tx: the position of
+// the tx before it, or the cursor the run itself started from when it is the first one.
+func cursorBefore(txs []*entity.KnownTxForStatusSync, txID string, runStart *entity.KnownTxSyncCursor) *entity.KnownTxSyncCursor {
+	idx := stdslices.IndexFunc(txs, func(tx *entity.KnownTxForStatusSync) bool { return tx.TxID == txID })
+	if idx > 0 {
+		return txs[idx-1].CursorOf()
+	}
+	if runStart != nil {
+		return runStart
+	}
+	// The zero cursor lies before every tx, and unlike nil it keeps the pass open.
+	return &entity.KnownTxSyncCursor{}
+}
+
+// syncCandidates checks the given overdue txs against the network: it proves the mined ones,
+// counts a failed attempt for the rest and applies the proof timeouts.
+// firstUnstarted names the first tx the run had no time left to look up ("" when it got to
+// all of them).
+func (s *synchronizeTxStatuses) syncCandidates(ctx context.Context, heightForCheck uint, statuses []wdk.ProvenTxReqStatus, candidates []*entity.KnownTxForStatusSync) (_ []wdk.TxSynchronizedStatus, firstUnstarted string, _ error) {
+	txsToSync, absentTxIDs, err := s.filterTxsByConfirmationDepth(ctx, candidates)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to filter txs by confirmation depth: %w", err)
 	}
 
 	if len(txsToSync) == 0 && len(absentTxIDs) == 0 {
 		logging.Trace(ctx, s.logger, "no transactions with sufficient confirmations to synchronize", slog.Any("height", heightForCheck), slog.Uint64("requiredDepth", uint64(s.syncTxStatusesConfig.BlocksDelay)))
-		return s.finishWithoutSync(ctx)
+		return nil, "", s.finishWithoutSync(ctx)
 	}
 
 	txIDs := slices.Map(txsToSync, func(tx *entity.KnownTxForStatusSync) string {
@@ -473,80 +579,84 @@ func (s *synchronizeTxStatuses) doSynchronizeTxStatuses(ctx context.Context, hei
 
 	lookups, err := s.loadStatusLookups(ctx, lookupTxIDs)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	// From here on every return carries txStatuses: each entry is already committed as mined,
 	// and a completed tx is never selected again, so dropping it would lose its event for good.
-	var txStatuses []wdk.TxSynchronizedStatus
-	var failedAttempts []string
-	for _, txToSync := range txsToSync {
-		if err = ctx.Err(); err != nil {
-			return txStatuses, fmt.Errorf("context canceled, aborting synchronizeTxStatuses: %w", err)
-		}
-
-		status, proven, proveErr := s.proveTx(ctx, txToSync, heightForCheck, lookups)
-		if proveErr != nil {
-			return txStatuses, proveErr
-		}
-
-		if !proven {
-			failedAttempts = append(failedAttempts, txToSync.TxID)
-			continue
-		}
-
-		txStatuses = append(txStatuses, status)
+	txStatuses, failedAttempts, firstUnstarted, err := s.proveTxs(ctx, txsToSync, heightForCheck, lookups)
+	if err != nil {
+		return txStatuses, "", err
 	}
 
 	// Count network-NOT_FOUND txs as failed attempts too: they can never be found by the
 	// MerklePath poll, and without a growing attempts counter ApplyProofTimeouts would
 	// never requeue or terminally fail them (the "rejected but wedged in-flight" bug).
-	failedAttempts = append(failedAttempts, absentTxIDs...)
+	// Only those before where the run stopped: the next run checks the rest again.
+	failedAttempts = append(failedAttempts, txIDsBefore(candidates, absentTxIDs, firstUnstarted)...)
 
 	timeoutStatuses, err := s.applyAttemptsAndTimeouts(ctx, failedAttempts, statuses, lookups)
 	if err != nil {
-		return txStatuses, err
+		return txStatuses, "", err
 	}
 	txStatuses = append(txStatuses, timeoutStatuses...)
 
 	if err := s.reviewKnownTxStatuses(ctx); err != nil {
-		return txStatuses, fmt.Errorf("failed to review known tx statuses: %w", err)
+		return txStatuses, "", fmt.Errorf("failed to review known tx statuses: %w", err)
 	}
 
-	return txStatuses, nil
+	return txStatuses, firstUnstarted, nil
 }
 
-// findTxsReadyForSync pages through the txs that are due for a proof check, up to
-// syncTxStatusMaxPages pages.
-func (s *synchronizeTxStatuses) findTxsReadyForSync(ctx context.Context, statuses []wdk.ProvenTxReqStatus, broadcastBefore *time.Time) ([]*entity.KnownTxForStatusSync, error) {
+// txIDsBefore keeps the txIDs that come before stopAt in the candidates' order, or all of them
+// when stopAt is "" (the run got to every candidate). The next run starts again at stopAt, so
+// counting an attempt for a tx after it would count that tx twice in one pass.
+func txIDsBefore(candidates []*entity.KnownTxForStatusSync, txIDs []string, stopAt string) []string {
+	stop := stdslices.IndexFunc(candidates, func(tx *entity.KnownTxForStatusSync) bool { return tx.TxID == stopAt })
+	if stopAt == "" || stop < 0 || len(txIDs) == 0 {
+		return txIDs
+	}
+	before := make(map[string]bool, stop)
+	for _, tx := range candidates[:stop] {
+		before[tx.TxID] = true
+	}
+	return slices.Filter(txIDs, func(txID string) bool { return before[txID] })
+}
+
+// findTxsReadyForSync pages through the txs due for a proof check past the after cursor, oldest
+// first, up to MaxTxsPerRun of them. reachedEnd reports that no more overdue txs follow.
+func (s *synchronizeTxStatuses) findTxsReadyForSync(ctx context.Context, statuses []wdk.ProvenTxReqStatus, broadcastBefore *time.Time, after *entity.KnownTxSyncCursor) (_ []*entity.KnownTxForStatusSync, reachedEnd bool, _ error) {
+	maxTxs := must.ConvertToIntFromUnsigned(s.syncTxStatusesConfig.EffectiveMaxTxsPerRun())
+
 	var txsToSync []*entity.KnownTxForStatusSync
-	paging := queryopts.Paging{Limit: syncTxStatusesPerPage, Sort: "asc"}
-	for range syncTxStatusMaxPages {
-		txsPage, err := s.provenTxRepo.FindKnownTxIDsReadyForStatusSync(ctx, statuses, s.reorgReproveDelay, broadcastBefore, queryopts.WithPage(paging))
+	for len(txsToSync) < maxTxs {
+		limit := min(syncTxStatusesPerPage, maxTxs-len(txsToSync))
+		txsPage, err := s.provenTxRepo.FindKnownTxIDsReadyForStatusSync(ctx, statuses, s.reorgReproveDelay, broadcastBefore, after, limit)
 		if err != nil {
-			return nil, fmt.Errorf("provenTxRepo.FindKnownTxIDsReadyForStatusSync failed: %w", err)
+			return nil, false, fmt.Errorf("provenTxRepo.FindKnownTxIDsReadyForStatusSync failed: %w", err)
 		}
 
 		txsToSync = append(txsToSync, txsPage...)
 
-		if len(txsPage) < syncTxStatusesPerPage {
-			break
+		if len(txsPage) < limit {
+			metrics.RecordOverdueProofTxs(ctx, len(txsToSync))
+			return txsToSync, true, nil
 		}
 
-		paging.Next()
+		after = txsPage[len(txsPage)-1].CursorOf()
 	}
 	metrics.RecordOverdueProofTxs(ctx, len(txsToSync))
 
-	return txsToSync, nil
+	return txsToSync, false, nil
 }
 
 // finishWithoutSync ends a run that has no proof to check; the failure review still runs.
-func (s *synchronizeTxStatuses) finishWithoutSync(ctx context.Context) ([]wdk.TxSynchronizedStatus, error) {
+func (s *synchronizeTxStatuses) finishWithoutSync(ctx context.Context) error {
 	if err := s.reviewKnownTxStatuses(ctx); err != nil {
-		return nil, fmt.Errorf("failed to review known tx statuses: %w", err)
+		return fmt.Errorf("failed to review known tx statuses: %w", err)
 	}
 
-	return nil, nil
+	return nil
 }
 
 // statusLookups holds what the emitted status updates need besides the tx itself.
@@ -567,77 +677,6 @@ func (s *synchronizeTxStatuses) loadStatusLookups(ctx context.Context, txIDs []s
 	}
 
 	return statusLookups{references: references, labels: labels}, nil
-}
-
-// proveTx polls the merkle path of one candidate and, when it is mined, stores the proof. It
-// reports proven=false (and no error) when there is no usable proof yet, so the caller counts a
-// failed attempt.
-func (s *synchronizeTxStatuses) proveTx(ctx context.Context, txToSync *entity.KnownTxForStatusSync, heightForCheck uint, lookups statusLookups) (status wdk.TxSynchronizedStatus, proven bool, err error) {
-	s.logger.DebugContext(ctx, "synchronizing", slog.String("txID", txToSync.TxID), slog.Uint64("attempts", txToSync.Attempts))
-
-	merkleResult, err := s.services.MerklePath(ctx, txToSync.TxID)
-	if err != nil && !errors.Is(err, wdk.ErrNotFoundError) {
-		metrics.RecordManualProofCheck(ctx, metrics.ProofCheckError)
-		s.logger.WarnContext(
-			ctx,
-			"failed to get merkle path for transaction",
-			slog.Any("err", err),
-			slog.String("txID", txToSync.TxID),
-			slog.Uint64("attempts", txToSync.Attempts),
-			slog.String("status", string(txToSync.Status)),
-			slog.Any("height", heightForCheck),
-		)
-
-		return wdk.TxSynchronizedStatus{}, false, nil
-	}
-
-	if err != nil || merkleResult.BlockHeader == nil || merkleResult.MerklePath == nil {
-		metrics.RecordManualProofCheck(ctx, metrics.ProofCheckNotFound)
-		s.logger.DebugContext(
-			ctx,
-			"merkle path result is empty, this may be normal if the transaction is not yet mined",
-			slog.String("txID", txToSync.TxID),
-			slog.String("status", string(txToSync.Status)),
-			slog.Any("height", heightForCheck),
-		)
-
-		return wdk.TxSynchronizedStatus{}, false, nil
-	}
-
-	metrics.RecordManualProofCheck(ctx, metrics.ProofCheckFound)
-
-	transactionIDs, err := s.transactionRepo.FindTransactionIDsByTxID(ctx, txToSync.TxID)
-	if err != nil {
-		return wdk.TxSynchronizedStatus{}, false, fmt.Errorf("failed to find transaction IDs by txID %s: %w", txToSync.TxID, err)
-	}
-
-	notes := slices.Map(transactionIDs, func(transactionID uint) history.Builder {
-		return history.NewBuilder().NotifyTxOfProof(transactionID)
-	})
-
-	err = s.provenTxRepo.UpdateKnownTxAsMined(ctx, &entity.KnownTxAsMined{
-		TxID:        txToSync.TxID,
-		BlockHeight: merkleResult.BlockHeader.Height,
-		MerklePath:  merkleResult.MerklePath.Bytes(),
-		BlockHash:   merkleResult.BlockHeader.Hash,
-		MerkleRoot:  merkleResult.BlockHeader.MerkleRoot,
-		Notes:       notes,
-	})
-	if err != nil {
-		return wdk.TxSynchronizedStatus{}, false, fmt.Errorf("failed to update proven txs as mined: %w", err)
-	}
-	metrics.RecordProofApplied(ctx, metrics.ProofSourceManual)
-
-	return wdk.TxSynchronizedStatus{
-		TxID:        txToSync.TxID,
-		Status:      wdk.ProvenTxStatusCompleted,
-		Reference:   lookups.references[txToSync.TxID],
-		BlockHeight: merkleResult.BlockHeader.Height,
-		BlockHash:   merkleResult.BlockHeader.Hash,
-		MerklePath:  merkleResult.MerklePath,
-		MerkleRoot:  merkleResult.BlockHeader.MerkleRoot,
-		Labels:      lookups.labels[txToSync.TxID],
-	}, true, nil
 }
 
 // applyAttemptsAndTimeouts counts the failed proof attempts, then lets ApplyProofTimeouts move

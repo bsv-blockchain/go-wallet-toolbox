@@ -57,6 +57,9 @@ type ProviderFixture interface {
 	ScriptsVerifier() ScriptsVerifierFixture
 }
 
+// merkleRootConfirmed is the BHS verdict for a merkle root on the main chain.
+const merkleRootConfirmed = "CONFIRMED"
+
 type providerFixture struct {
 	testservices.ServicesFixture
 
@@ -173,6 +176,9 @@ func (p *providerFixture) WithBackgroundBroadcasterChannel(ch chan<- wdk.Current
 
 func (p *providerFixture) withServices() ProviderFixture {
 	p.ARC().IsUpAndRunning()
+	// Proofs are checked against the main chain before they are stored: every merkle root is on
+	// it unless a test says otherwise (BHS().OnMerkleRootVerifyResponse replaces this responder).
+	p.BHS().OnMerkleRootVerifyResponse(0, "", merkleRootConfirmed)
 
 	mockTransport := p.Transport()
 	p.servicesSniffer = testutils.NewHTTPSniffer(mockTransport)

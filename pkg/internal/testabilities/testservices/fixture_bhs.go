@@ -125,6 +125,9 @@ func (b *bhsFixture) WillBeUnreachable() error {
 		b.bhsAnyEndpointRegexFixture,
 		httpmock.NewErrorResponder(err),
 	)
+	// httpmock prefers exact-path responders over regexp ones, so a verify responder
+	// registered earlier (e.g. the storage provider fixture's default) is replaced explicitly.
+	b.transport.RegisterResponder(http.MethodPost, verifyMerkleRootPath, httpmock.NewErrorResponder(err))
 	return err
 }
 

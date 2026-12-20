@@ -295,8 +295,9 @@ func (p *process) resolveExternalMerklePath(ctx context.Context, ev *wdk.Broadca
 }
 
 // merklePathFromServices fetches the merkle proof for a txID from the configured services
-// (same source as synchronizeTxStatuses). A (nil, nil, nil) result means the proof is not
-// available yet - the polling safety net keeps the tx alive.
+// (same source as synchronizeTxStatuses), checked against the main chain. A (nil, nil, nil)
+// result means there is no usable proof yet (none, or one from a block off the main chain) -
+// the polling safety net keeps the tx alive.
 func (p *process) merklePathFromServices(ctx context.Context, txID string) (*transaction.MerklePath, *wdk.MerklePathBlockHeader, error) {
 	merkleResult, err := p.services.MerklePath(ctx, txID)
 	if err != nil {
@@ -308,7 +309,22 @@ func (p *process) merklePathFromServices(ctx context.Context, txID string) (*tra
 	if merkleResult.MerklePath == nil || merkleResult.BlockHeader == nil {
 		return nil, nil, nil
 	}
-	return merkleResult.MerklePath, merkleResult.BlockHeader, nil
+
+	header, onMainChain, err := mainChainHeader(ctx, p.services, txID, merkleResult)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !onMainChain {
+		p.logger.WarnContext(
+			ctx, "Ignoring a fetched proof for an externally mined tx from a block that is not on the main chain - leaving the tx to the polling safety net",
+			slog.String("txID", txID),
+			slog.Uint64("blockHeight", uint64(header.Height)),
+			slog.String("blockHash", header.Hash),
+		)
+		return nil, nil, nil
+	}
+
+	return merkleResult.MerklePath, header, nil
 }
 
 // advanceToBroadcastedFromExternalEvent advances an in-flight (unsent/sending) transaction

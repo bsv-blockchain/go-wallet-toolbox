@@ -70,6 +70,44 @@ func TestSynchronizeTx(t *testing.T) {
 	require.Equal(t, 1, givenProvider.ServicesSniffer().CountCallsByRegex(wocEndpointRegex))
 }
 
+// A provider may keep reporting a proof from a block that lost a reorg. The poll checks the
+// proof's root against the main chain and counts it as a failed attempt instead of storing it.
+func TestSynchronizeTxIgnoresAProofFromABlockOffTheMainChain(t *testing.T) {
+	given, cleanup := testabilities.Given(t)
+	defer cleanup()
+
+	// given:
+	givenProvider := given.Provider()
+	activeStorage := givenProvider.GORM()
+
+	// and:
+	txSpec, _ := given.Faucet(activeStorage, testusers.Alice).TopUp(100_000)
+
+	// and: the provider reports the tx mined, but the block is not on the main chain
+	givenProvider.ARC().WhenQueryingTx(txSpec.ID().String()).WillReturnWithMindedTx()
+	givenProvider.BHS().OnMerkleRootVerifyResponse(testservices.TestBlockHeight, "", "INVALID")
+	givenProvider.WhatsOnChain().OnTipBlockHeaderWillRespondWithOneElementList()
+	givenProvider.WhatsOnChain().WillRespondOnTxStatus(200, testservices.TxStatusExpectation{
+		ExpectBlockHash:   testservices.TestBlockHash,
+		ExpectBlockHeight: int64(testservices.TestBlockHeight),
+	})
+
+	// when:
+	statuses, err := activeStorage.SynchronizeTransactionStatuses(t.Context())
+
+	// then:
+	require.NoError(t, err)
+	assert.Empty(t, statuses)
+
+	// and: no proof is stored and the failed attempt is counted
+	thenDBState := testabilities.ThenDBState(t, activeStorage)
+	thenDBState.
+		HasKnownTX(txSpec.ID().String()).
+		WithStatus(wdk.ProvenTxStatusUnmined).
+		WithAttempts(1).
+		NotMined()
+}
+
 func TestSynchronizeManyTxs(t *testing.T) {
 	given, cleanup := testabilities.Given(t)
 	defer cleanup()
@@ -786,7 +824,7 @@ func TestSynchronizeTxReturnsProvenTxsWhenRunIsCanceled(t *testing.T) {
 	givenProvider := given.Provider()
 	activeStorage := givenProvider.GORM()
 
-	// and: three txs; the first two are mined, the third is never reached
+	// and: three mined txs, proven concurrently
 	faucet := given.Faucet(activeStorage, testusers.Alice)
 	txIDs := make([]string, 3)
 	for i := range txIDs {
@@ -815,17 +853,31 @@ func TestSynchronizeTxReturnsProvenTxsWhenRunIsCanceled(t *testing.T) {
 	// when:
 	results, err := activeStorage.SynchronizeTransactionStatuses(ctx)
 
-	// then: the run fails, but the tx already proven in it is still returned
+	// then: the run fails
 	require.ErrorIs(t, err, context.Canceled)
-	require.Len(t, results, 1)
-	assert.Equal(t, txIDs[0], results[0].TxID)
-	assert.Equal(t, wdk.ProvenTxStatusCompleted, results[0].Status)
 
-	// and:
-	testabilities.ThenDBState(t, activeStorage).
-		HasKnownTX(txIDs[0]).
-		WithStatus(wdk.ProvenTxStatusCompleted).
-		IsMined()
+	// and: the tx whose lookup canceled the run is not proven
+	returned := make(map[string]bool, len(results))
+	for _, result := range results {
+		assert.Equal(t, wdk.ProvenTxStatusCompleted, result.Status)
+		returned[result.TxID] = true
+	}
+	assert.False(t, returned[txIDs[1]])
+
+	// and: every tx committed as mined is returned, so its event is not lost; the rest stay
+	// unmined for the next run
+	for _, txID := range txIDs {
+		if returned[txID] {
+			testabilities.ThenDBState(t, activeStorage).
+				HasKnownTX(txID).
+				WithStatus(wdk.ProvenTxStatusCompleted).
+				IsMined()
+			continue
+		}
+		testabilities.ThenDBState(t, activeStorage).
+			HasKnownTX(txID).
+			WithStatus(wdk.ProvenTxStatusUnmined)
+	}
 }
 
 func TestSynchronizeTxPollsProofOnlyAfterConfiguredBlocks(t *testing.T) {

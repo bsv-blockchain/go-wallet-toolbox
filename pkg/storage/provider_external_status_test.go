@@ -163,6 +163,45 @@ func TestExternalStatusMinedWithoutPathFallsBackToServices(t *testing.T) {
 		WithStatus(wdk.TxStatusCompleted)
 }
 
+// A MINED event without a merkle path whose fallback proof is from a block not on the main
+// chain (e.g. one that lost a reorg) leaves the tx unmined for the polling safety net.
+func TestExternalStatusMinedWithoutPathIgnoresAFallbackProofOffTheMainChain(t *testing.T) {
+	// given:
+	given, cleanup := testabilities.Given(t)
+	defer cleanup()
+	givenProvider := given.Provider()
+	activeStorage := givenProvider.
+		WithRandomizer(randomizer.NewTestRandomizer()).
+		GORM()
+
+	// and:
+	_, signedTx := given.Action(activeStorage).Processed()
+	txID := signedTx.TxID().String()
+
+	// and: the services return a proof whose root is not on the main chain:
+	givenProvider.ARC().WhenQueryingTx(txID).WillReturnWithMindedTx()
+	orphaned := testutils.MockValidMerklePath(t, txID, 2000)
+	orphanedRoot, err := orphaned.ComputeRootHex(&txID)
+	require.NoError(t, err)
+	givenProvider.BHS().OnMerkleRootVerifyResponse(2000, orphanedRoot, "INVALID")
+
+	// when:
+	result, err := activeStorage.ProcessExternalTxStatusUpdate(t.Context(), wdk.BroadcastStatusEvent{
+		TxID:   txID,
+		Status: minedStatus,
+	}, true)
+
+	// then: nothing is applied
+	require.NoError(t, err)
+	require.Empty(t, result.Synchronized)
+
+	// and: the tx is still waiting for a proof
+	testabilities.ThenDBState(t, activeStorage).
+		HasKnownTX(txID).
+		WithStatus(wdk.ProvenTxStatusUnmined).
+		NotMined()
+}
+
 // A SEEN_ON_NETWORK event advances an in-flight (sending) transaction to the same
 // post-broadcast status broadcastTxs sets after a successful broadcast (unmined),
 // and records a history note about the event.
