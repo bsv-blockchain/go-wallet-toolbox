@@ -4,11 +4,11 @@ go 1.27.4
 
 require (
 	github.com/alicebob/miniredis/v2 v2.41.0
-	github.com/bsv-blockchain/aerospike-client-go/v8 v8.7.1-bsv6
-	github.com/bsv-blockchain/go-bsv-middleware v0.16.8
-	github.com/bsv-blockchain/go-chaintracks v1.4.10
-	github.com/bsv-blockchain/go-sdk v1.7.11
-	github.com/bsv-blockchain/go-teranode-p2p-client v0.3.7
+	github.com/bsv-blockchain/aerospike-client-go/v8 v8.10.0-bsv1
+	github.com/bsv-blockchain/go-bsv-middleware v0.16.9
+	github.com/bsv-blockchain/go-chaintracks v1.4.11
+	github.com/bsv-blockchain/go-sdk v1.7.12
+	github.com/bsv-blockchain/go-teranode-p2p-client v0.3.8
 	github.com/bsv-blockchain/universal-test-vectors v0.6.1
 	github.com/filecoin-project/go-jsonrpc v0.10.3
 	github.com/go-co-op/gocron/v2 v2.23.2
@@ -19,8 +19,8 @@ require (
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/jarcoal/httpmock v1.4.2
-	github.com/mattn/go-sqlite3 v1.14.54
-	github.com/mrz1836/go-whatsonchain v1.4.0
+	github.com/mattn/go-sqlite3 v1.14.55
+	github.com/mrz1836/go-whatsonchain v1.4.1
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/spf13/viper v1.21.0
 	github.com/stretchr/testify v1.12.1
@@ -76,9 +76,9 @@ require (
 	github.com/bitcoin-sv/bdk/module/gobdk v1.4.0 // indirect
 	github.com/bsv-blockchain/go-batcher/v2 v2.1.2 // indirect
 	github.com/bsv-blockchain/go-bt/v2 v2.7.6 // indirect
-	github.com/bsv-blockchain/go-chaincfg v1.7.1 // indirect
+	github.com/bsv-blockchain/go-chaincfg v1.7.2 // indirect
 	github.com/bsv-blockchain/go-lockfree-queue v1.2.1 // indirect
-	github.com/bsv-blockchain/go-p2p-message-bus v0.3.5 // indirect
+	github.com/bsv-blockchain/go-p2p-message-bus v0.3.6 // indirect
 	github.com/bsv-blockchain/go-safe-conversion v1.2.1 // indirect
 	github.com/bsv-blockchain/go-subtree v1.7.1 // indirect
 	github.com/bsv-blockchain/go-tx-map v1.5.2 // indirect
