@@ -3,7 +3,7 @@ module github.com/bsv-blockchain/go-wallet-toolbox-manual-tests
 go 1.27.4
 
 require (
-	github.com/bsv-blockchain/go-sdk v1.7.11
+	github.com/bsv-blockchain/go-sdk v1.7.12
 	github.com/bsv-blockchain/go-wallet-toolbox v1.24.3
 	github.com/charmbracelet/bubbles v1.0.1
 	github.com/charmbracelet/bubbletea v1.3.11
@@ -40,17 +40,17 @@ require (
 	github.com/benbjohnson/clock v1.3.5 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bitcoin-sv/bdk/module/gobdk v1.4.0 // indirect
-	github.com/bsv-blockchain/aerospike-client-go/v8 v8.7.1-bsv6 // indirect
+	github.com/bsv-blockchain/aerospike-client-go/v8 v8.10.0-bsv1 // indirect
 	github.com/bsv-blockchain/go-batcher/v2 v2.1.2 // indirect
-	github.com/bsv-blockchain/go-bsv-middleware v0.16.8 // indirect
+	github.com/bsv-blockchain/go-bsv-middleware v0.16.9 // indirect
 	github.com/bsv-blockchain/go-bt/v2 v2.7.6 // indirect
-	github.com/bsv-blockchain/go-chaincfg v1.7.1 // indirect
-	github.com/bsv-blockchain/go-chaintracks v1.4.10 // indirect
+	github.com/bsv-blockchain/go-chaincfg v1.7.2 // indirect
+	github.com/bsv-blockchain/go-chaintracks v1.4.11 // indirect
 	github.com/bsv-blockchain/go-lockfree-queue v1.2.1 // indirect
-	github.com/bsv-blockchain/go-p2p-message-bus v0.3.5 // indirect
+	github.com/bsv-blockchain/go-p2p-message-bus v0.3.6 // indirect
 	github.com/bsv-blockchain/go-safe-conversion v1.2.1 // indirect
 	github.com/bsv-blockchain/go-subtree v1.7.1 // indirect
-	github.com/bsv-blockchain/go-teranode-p2p-client v0.3.7 // indirect
+	github.com/bsv-blockchain/go-teranode-p2p-client v0.3.8 // indirect
 	github.com/bsv-blockchain/go-tx-map v1.5.2 // indirect
 	github.com/bsv-blockchain/go-wire v1.5.2 // indirect
 	github.com/bsv-blockchain/teranode v0.16.1 // indirect
@@ -155,7 +155,7 @@ require (
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mattn/go-localereader v0.0.1 // indirect
 	github.com/mattn/go-runewidth v0.0.31 // indirect
-	github.com/mattn/go-sqlite3 v1.14.54 // indirect
+	github.com/mattn/go-sqlite3 v1.14.55 // indirect
 	github.com/mgutz/ansi v0.0.0-20200706080929-d51e80ef957d // indirect
 	github.com/miekg/dns v1.1.73 // indirect
 	github.com/mikioh/tcpinfo v0.0.0-20190314235526-30a79bb1804b // indirect
@@ -164,7 +164,7 @@ require (
 	github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd // indirect
 	github.com/modern-go/reflect2 v1.0.3-0.20250322232337-35a7c28c31ee // indirect
 	github.com/mr-tron/base58 v1.3.0 // indirect
-	github.com/mrz1836/go-whatsonchain v1.4.0 // indirect
+	github.com/mrz1836/go-whatsonchain v1.4.1 // indirect
 	github.com/muesli/ansi v0.0.0-20230316100256-276c6243b2f6 // indirect
 	github.com/muesli/cancelreader v0.2.2 // indirect
 	github.com/muesli/termenv v0.16.0 // indirect
