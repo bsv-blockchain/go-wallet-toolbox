@@ -14,6 +14,10 @@ import (
 const (
 	defaultRetryCount    = 3
 	defaultRetryInterval = 1 * time.Second
+	// defaultRetryMaxWait caps a single retry wait. resty backs off exponentially
+	// with jitter from defaultRetryInterval (1s, 1-2s, 2-4s, ...) and honors a
+	// Retry-After hint up to this cap.
+	defaultRetryMaxWait = 10 * time.Second
 )
 
 // RetryOnErrOr5xx is a retry condition that retries on any error or if the response status code is 5xx.
@@ -89,7 +93,8 @@ func NewRestyClientFactory() *RestyClientFactory {
 		base: resty.New().
 			SetRetryCount(defaultRetryCount).
 			SetRetryWaitTime(defaultRetryInterval).
-			SetRetryMaxWaitTime(defaultRetryCount * defaultRetryInterval).
+			SetRetryMaxWaitTime(defaultRetryMaxWait).
+			SetRetryAfter(retryAfterHeader).
 			SetTransport(transport).
 			AddRetryCondition(retryOnTooManyRequestsStatus),
 	}

@@ -31,6 +31,7 @@ import (
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/logging"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/services/internal/httpx"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/tracing"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 )
 
 // Config is the configuration of the Arcade service.
@@ -42,14 +43,30 @@ const ServiceName = defs.ArcadeServiceName
 // defaultRetryAfter is used when Arcade responds 503 without a parsable Retry-After header.
 const defaultRetryAfter = 5 * time.Second
 
-// BackpressureError is returned when Arcade responds 503 (backpressure).
+// BackpressureError is returned when Arcade asks the client to slow down: 503
+// (Arcade is overloaded) or 429 (the caller exceeded its rate limit).
 // RetryAfter carries the parsed Retry-After header (or a 5s default).
 type BackpressureError struct {
 	RetryAfter time.Duration
+	// StatusCode is the HTTP status Arcade answered with (503 or 429).
+	StatusCode int
+}
+
+// RateLimited reports a 429: Arcade is healthy, only this caller is over its limit.
+func (e *BackpressureError) RateLimited() bool {
+	return e.StatusCode == http.StatusTooManyRequests
+}
+
+// Is makes a 429 match wdk.ErrBroadcastRateLimited, for callers outside the services.
+func (e *BackpressureError) Is(target error) bool {
+	return target == wdk.ErrBroadcastRateLimited && e.RateLimited()
 }
 
 // Error returns the error string; it's the implementation of the error interface.
 func (e *BackpressureError) Error() string {
+	if e.RateLimited() {
+		return fmt.Sprintf("arcade rate limit exceeded, retry after %s", e.RetryAfter)
+	}
 	return fmt.Sprintf("arcade is applying backpressure, retry after %s", e.RetryAfter)
 }
 
@@ -141,6 +158,7 @@ func New(logger *slog.Logger, httpClient *resty.Client, config Config) *Service 
 		// debug request logs dump every header: never let the API key or the callback
 		// token reach the logs. RequestLog.Header is a copy, so this does not alter the request sent.
 		OnRequestLog(redactSecrets)
+	httpClient.RetryConditions = []resty.RetryConditionFunc{exceptBroadcastRateLimit(httpClient.RetryConditions)}
 
 	broadcastHeaders := httpx.NewHeaders().
 		ContentType().Value("application/octet-stream").
@@ -167,6 +185,27 @@ func New(logger *slog.Logger, httpClient *resty.Client, config Config) *Service 
 }
 
 const redacted = "[REDACTED]"
+
+// exceptBroadcastRateLimit keeps the client's retry conditions, but never retries a 429 to a
+// broadcast (POST): the broadcast router paces every worker on it (see BackpressureError),
+// and a retry per request would multiply the posts sent while over the rate limit. Lookups
+// keep their retries. With no conditions, resty's default (retry on error) is kept.
+func exceptBroadcastRateLimit(conditions []resty.RetryConditionFunc) resty.RetryConditionFunc {
+	return func(res *resty.Response, err error) bool {
+		if res != nil && res.Request != nil && res.Request.Method == http.MethodPost && res.StatusCode() == http.StatusTooManyRequests {
+			return false
+		}
+		if len(conditions) == 0 {
+			return err != nil
+		}
+		for _, condition := range conditions {
+			if condition(res, err) {
+				return true
+			}
+		}
+		return false
+	}
+}
 
 // redactSecrets masks the Authorization and X-CallbackToken headers in resty debug request logs.
 func redactSecrets(rl *resty.RequestLog) error {

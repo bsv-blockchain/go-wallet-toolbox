@@ -112,7 +112,7 @@ func New(logger *slog.Logger, config defs.WalletServices, opts ...func(*Options)
 		arcImpl := Implementation{
 			MerklePath: arcService.MerklePath,
 		}
-		if !config.Arcade.Enabled {
+		if !config.Arcade.Enabled && !config.ArcConfig.DisableBroadcast {
 			arcImpl.PostEF = arcService.PostEF
 		}
 		predefined = append(predefined, Named[Implementation]{
@@ -124,7 +124,7 @@ func New(logger *slog.Logger, config defs.WalletServices, opts ...func(*Options)
 	// GorillaPool ARC is a broadcast-only failover target: it is deliberately NOT added
 	// to the predefined implementations (e.g. its MerklePath does not join the queues).
 	var arcGorillaPoolService *arc.Service
-	if config.ArcGorillaPoolConfig.Enabled {
+	if config.ArcGorillaPoolConfig.Enabled && !config.ArcGorillaPoolConfig.DisableBroadcast {
 		arcGorillaPoolService = arc.NewNamed(defs.ArcGorillaPoolServiceName, logger, options.RestyClientFactory.New(), config.ArcGorillaPoolConfig)
 	}
 
@@ -167,7 +167,7 @@ func New(logger *slog.Logger, config defs.WalletServices, opts ...func(*Options)
 			IsUtxo:               wocService.IsUtxo,
 			BsvExchangeRate:      wocService.UpdateBsvExchangeRate,
 		}
-		if !config.Arcade.Enabled {
+		if !config.Arcade.Enabled && !config.WhatsOnChain.DisableBroadcast {
 			wocImpl.PostTX = wocService.PostTX
 		}
 		predefined = append(predefined, Named[Implementation]{
@@ -190,7 +190,7 @@ func New(logger *slog.Logger, config defs.WalletServices, opts ...func(*Options)
 			ChainHeaderByHeight:  bitailsService.ChainHeaderByHeight,
 			GetStatusForTxIDs:    bitailsService.GetStatusForTxIDs,
 		}
-		if !config.Arcade.Enabled {
+		if !config.Arcade.Enabled && !config.Bitails.DisableBroadcast {
 			bitailsImpl.PostTX = bitailsService.PostTX
 		}
 		predefined = append(predefined, Named[Implementation]{
@@ -228,7 +228,13 @@ func New(logger *slog.Logger, config defs.WalletServices, opts ...func(*Options)
 			ProbeInterval:    time.Duration(config.Arcade.CircuitBreaker.HealthProbeIntervalSeconds) * time.Second, //nolint:gosec // G115: safe; probe intervals are small values validated by config
 			Probe:            arcadeService.Healthy,
 		})
-		router = newBroadcastRouter(logger, breaker, arcadeService, arcService, arcGorillaPoolService, wocService, bitailsService)
+		router = newBroadcastRouter(
+			logger, breaker, arcadeService,
+			unlessBroadcastDisabled(arcService, config.ArcConfig.DisableBroadcast),
+			arcGorillaPoolService,
+			unlessBroadcastDisabled(wocService, config.WhatsOnChain.DisableBroadcast),
+			unlessBroadcastDisabled(bitailsService, config.Bitails.DisableBroadcast),
+		)
 	}
 
 	var chaintracksAdapter *chaintracksclient.Adapter
@@ -795,7 +801,13 @@ func (s *WalletServices) PostFromBEEF(ctx context.Context, beef *transaction.Bee
 	// Arcade-first routing with circuit-breaker failover.
 	if s.broadcastRouter != nil {
 		for _, p := range pending {
-			allResults = append(allResults, s.broadcastRouter.broadcast(ctx, p.tx, p.txID)...)
+			results := s.broadcastRouter.broadcast(ctx, p.tx, p.txID)
+			allResults = append(allResults, results...)
+			if len(results) > 0 && errors.Is(results[len(results)-1].Error, wdk.ErrBroadcastRateLimited) {
+				// pending is ordered parents first: the rest may spend this tx, so it must
+				// not go out ahead of it. Without a result of their own they stay retryable too.
+				break
+			}
 		}
 		return allResults, nil
 	}
@@ -1249,4 +1261,13 @@ func postEFViaBatch(batch PostEFBatchFunc) PostEFFunc {
 		}
 		return results[0], nil
 	}
+}
+
+// unlessBroadcastDisabled returns svc as a broadcast failover target, or nil when its
+// configuration keeps it out of broadcasting.
+func unlessBroadcastDisabled[T any](svc *T, disabled bool) *T {
+	if disabled {
+		return nil
+	}
+	return svc
 }

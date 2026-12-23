@@ -3,7 +3,6 @@ package services
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"time"
 
@@ -19,9 +18,16 @@ import (
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 )
 
-// defaultMaxBackpressureWait bounds how long the router honors an Arcade
-// Retry-After hint before retrying the primary broadcast.
-const defaultMaxBackpressureWait = 30 * time.Second
+const (
+	// defaultMaxBackpressureWait caps a single backpressure pause of the primary, and is
+	// how long one broadcast may wait in total for the primary to accept posts again
+	// (unless the caller set a shorter wdk.WithBroadcastWaitLimit or deadline).
+	defaultMaxBackpressureWait = 30 * time.Second
+
+	// backpressureBaseDelay is the first step of the exponential backoff on
+	// backpressure: 1s, 2s, 4s, 8s... (plus jitter), never shorter than Retry-After.
+	backpressureBaseDelay = time.Second
+)
 
 // postBEEFMethod is the method name under which broadcast attempts are recorded.
 const postBEEFMethod = "PostBEEF"
@@ -49,10 +55,11 @@ type broadcastRouter struct {
 	primary   broadcastTarget
 	breaker   *circuitbreaker.CircuitBreaker
 	failovers []broadcastTarget
-	// maxBackpressureWait bounds honored Retry-After delays (default 30s).
+	// maxBackpressureWait is how long one broadcast may wait for the primary to accept
+	// posts again after it pushed back (default 30s).
 	maxBackpressureWait time.Duration
-	// sleep is the context-aware wait used for backpressure; injectable for tests.
-	sleep func(ctx context.Context, d time.Duration)
+	// gate holds every post to the primary back while it applies backpressure.
+	gate *broadcastGate
 	// history records every broadcast attempt; nil records nothing.
 	history *servicequeue.CallHistory
 }
@@ -78,6 +85,8 @@ func broadcastOutcome(posted *wdk.PostedTxID, err error) string {
 	switch {
 	case err == nil:
 		return string(posted.Result)
+	case errors.As(err, &backpressure) && backpressure.RateLimited():
+		return "rate_limited"
 	case errors.As(err, &backpressure):
 		return "backpressure"
 	case isContextError(err):
@@ -109,7 +118,7 @@ func newBroadcastRouter(
 			},
 		},
 		maxBackpressureWait: defaultMaxBackpressureWait,
-		sleep:               sleepWithContext,
+		gate:                newBroadcastGate(defaultMaxBackpressureWait),
 	}
 
 	if arcService != nil {
@@ -169,23 +178,12 @@ func (r *broadcastRouter) recordFailover(ctx context.Context, reason string) {
 	}
 }
 
-// tryPrimary attempts the primary broadcaster, handling a single backpressure retry.
-// It returns (results, true) when the outcome is final (success, context cancellation,
-// or a tx-level rejection). It returns (results, false) when the primary transport failed
-// and the caller should continue with the failover chain.
+// tryPrimary attempts the primary broadcaster through the backpressure gate. It returns
+// (results, true) when the outcome is final (success, context cancellation, a tx-level
+// rejection, or a rate limit that outlived the wait budget). It returns (results, false)
+// when the primary transport failed and the caller should continue with the failover chain.
 func (r *broadcastRouter) tryPrimary(ctx context.Context, tx *broadcastTx, txID string) ([]*wdk.PostFromBEEFServiceResult, bool) {
-	posted, err := r.post(ctx, r.primary, tx, txID)
-
-	var backpressure *arcade.BackpressureError
-	if errors.As(err, &backpressure) {
-		posted, err = r.retryAfterBackpressure(ctx, tx, txID, backpressure)
-		if ctx.Err() != nil {
-			// the caller went away while the router honored backpressure: report it
-			// without retrying and without poisoning the circuit breaker (Arcade itself
-			// may be perfectly healthy).
-			return []*wdk.PostFromBEEFServiceResult{{Name: r.primary.name, Error: err}}, true
-		}
-	}
+	posted, err := r.postPrimary(ctx, tx, txID)
 
 	if err == nil && posted == nil {
 		// the primary broke the broadcastTarget contract (nil result, nil error):
@@ -196,6 +194,21 @@ func (r *broadcastRouter) tryPrimary(ctx context.Context, tx *broadcastTx, txID 
 	if err == nil {
 		r.breaker.RecordSuccess(ctx)
 		return []*wdk.PostFromBEEFServiceResult{targetResult(r.primary.name, posted)}, true
+	}
+
+	var backpressure *arcade.BackpressureError
+	if errors.As(err, &backpressure) && backpressure.RateLimited() {
+		// 429: Arcade is healthy and this wallet is over its rate limit. Not a service
+		// failure, so it must not count against the circuit breaker, and failing over
+		// would only route around the limit the operator chose (and lose Arcade's
+		// status events). The tx stays retryable and is posted again later.
+		r.logger.WarnContext(
+			ctx, "primary broadcaster still rate limited after the wait budget, leaving tx for retry",
+			slog.String("txID", txID),
+			slog.String("service", r.primary.name),
+			slog.String("error", err.Error()),
+		)
+		return []*wdk.PostFromBEEFServiceResult{{Name: r.primary.name, Error: err}}, true
 	}
 
 	if isContextError(err) {
@@ -211,7 +224,7 @@ func (r *broadcastRouter) tryPrimary(ctx context.Context, tx *broadcastTx, txID 
 		return []*wdk.PostFromBEEFServiceResult{{Name: r.primary.name, Error: err}}, ctx.Err() != nil
 	}
 
-	// transport failure (or repeated backpressure): count it and fail over
+	// transport failure (or 503 backpressure that outlived the wait budget): count it and fail over
 	r.breaker.RecordFailure(ctx)
 	r.logger.WarnContext(
 		ctx, "primary broadcaster failed, failing over",
@@ -222,20 +235,55 @@ func (r *broadcastRouter) tryPrimary(ctx context.Context, tx *broadcastTx, txID 
 	return []*wdk.PostFromBEEFServiceResult{{Name: r.primary.name, Error: err}}, false
 }
 
-// retryAfterBackpressure waits the Retry-After hint and re-attempts the primary broadcast.
-// It returns a context-wrapped error when the caller is canceled during the wait.
-func (r *broadcastRouter) retryAfterBackpressure(ctx context.Context, tx *broadcastTx, txID string, bp *arcade.BackpressureError) (*wdk.PostedTxID, error) {
-	wait := min(bp.RetryAfter, r.maxBackpressureWait)
-	r.logger.InfoContext(
-		ctx, "primary broadcaster applied backpressure, retrying once",
-		slog.String("txID", txID),
-		slog.Duration("wait", wait),
-	)
-	r.sleep(ctx, wait)
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, fmt.Errorf("broadcast canceled while honoring backpressure: %w", ctxErr)
+// postPrimary posts to the primary through the gate, posting again while the primary
+// answers with backpressure (429/503). It gives up once the gate would stay closed past
+// the broadcast's wait budget, returning a *arcade.BackpressureError.
+func (r *broadcastRouter) postPrimary(ctx context.Context, tx *broadcastTx, txID string) (*wdk.PostedTxID, error) {
+	giveUpAt := r.giveUpAt(ctx)
+	for {
+		turn, err := r.gate.enter(ctx, giveUpAt)
+		if err != nil {
+			return nil, err
+		}
+		posted, err := r.postThroughGate(ctx, turn, tx, txID)
+
+		var backpressure *arcade.BackpressureError
+		if !errors.As(err, &backpressure) {
+			return posted, err
+		}
+		r.logger.InfoContext(
+			ctx, "primary broadcaster applied backpressure, pausing broadcasts",
+			slog.String("txID", txID),
+			slog.Int("statusCode", backpressure.StatusCode),
+			slog.Duration("retryAfter", backpressure.RetryAfter),
+			slog.Bool("recovering", turn),
+		)
 	}
-	return r.post(ctx, r.primary, tx, txID)
+}
+
+// postThroughGate posts to the primary after gate.enter and reports the outcome to the gate,
+// also when the post panics: a turn that is never given back would hold every broadcast forever.
+func (r *broadcastRouter) postThroughGate(ctx context.Context, turn bool, tx *broadcastTx, txID string) (*wdk.PostedTxID, error) {
+	outcome := errNoResult // what a panicking post reports
+	defer func() { r.gate.leave(turn, outcome) }()
+	posted, err := r.post(ctx, r.primary, tx, txID)
+	outcome = err
+	return posted, err
+}
+
+// giveUpAt is when a broadcast stops waiting for the primary to accept posts again: after
+// maxBackpressureWait, the caller's wdk.WithBroadcastWaitLimit, or the ctx deadline,
+// whichever comes first.
+func (r *broadcastRouter) giveUpAt(ctx context.Context) time.Time {
+	budget := r.maxBackpressureWait
+	if limit, ok := wdk.BroadcastWaitLimit(ctx); ok {
+		budget = min(budget, limit)
+	}
+	giveUpAt := r.gate.now().Add(budget)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(giveUpAt) {
+		giveUpAt = deadline
+	}
+	return giveUpAt
 }
 
 // runFailovers iterates failover targets sequentially, stopping at the first success.

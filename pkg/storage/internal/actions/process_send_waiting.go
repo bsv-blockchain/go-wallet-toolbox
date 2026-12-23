@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/queryopts"
@@ -118,9 +119,22 @@ func (p *process) SendWaitingTransactions(ctx context.Context, minTransactionAge
 			batchErrs = append(batchErrs, batchErr)
 			continue
 		}
-		if res != nil {
-			results.SendWithResults = append(results.SendWithResults, res.SendWithResults...)
-			results.NotDelayedResults = append(results.NotDelayedResults, res.NotDelayedResults...)
+		if res == nil {
+			continue
+		}
+		// A rate-limited transaction has no outcome to report yet; it is still waiting.
+		outcomes := slices.DeleteFunc(slices.Clone(res.NotDelayedResults), func(r wdk.ReviewActionResult) bool { return r.RateLimited() })
+		results.SendWithResults = append(results.SendWithResults, res.SendWithResults...)
+		results.NotDelayedResults = append(results.NotDelayedResults, outcomes...)
+		if len(outcomes) < len(res.NotDelayedResults) {
+			// The next batches would hit the same limit, and one that got through could
+			// overtake a parent left behind here.
+			log.WarnContext(
+				ctx, "broadcaster rate limit reached; deferring remaining batches to the next run",
+				slog.Int("processed", processed),
+				slog.Int("deferred", len(batchesToBroadcast)-processed),
+			)
+			break
 		}
 	}
 

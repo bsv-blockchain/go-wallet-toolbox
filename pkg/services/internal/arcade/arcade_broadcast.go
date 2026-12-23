@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -18,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/history"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/services/internal/httpx"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/tracing"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 )
@@ -27,9 +26,9 @@ import (
 //
 // Transport errors (network, 5xx except 503) result in (nil, err).
 // An Arcade-level rejection (400 and other 4xx) results in a result with Error set and err == nil.
-// A 503, or a 429 rate-limit response that outlived the client's retries, results in
-// (nil, *BackpressureError) with the parsed Retry-After header (seconds int or HTTP
-// date; default 5s when absent/unparseable).
+// A 503 or a 429 results in (nil, *BackpressureError) with the status and the parsed
+// Retry-After header (seconds int or HTTP date; default 5s when absent/unparseable);
+// the broadcast router owns the retry.
 // A 401/403 (API key missing, invalid, revoked or expired) results in (nil, *AuthError):
 // the credentials were refused, the transaction was never judged.
 // An efHex decode failure results in a wdk.PostedTxIDResultError result with err == nil.
@@ -135,7 +134,10 @@ func (s *Service) broadcast(ctx context.Context, efBytes []byte) (_ *TXInfo, _ *
 		return result, nil, nil
 	case response.StatusCode() == http.StatusServiceUnavailable,
 		response.StatusCode() == http.StatusTooManyRequests:
-		return nil, nil, &BackpressureError{RetryAfter: parseRetryAfter(response.Header().Get("Retry-After"))}
+		return nil, nil, &BackpressureError{
+			RetryAfter: parseRetryAfter(response.Header().Get("Retry-After")),
+			StatusCode: response.StatusCode(),
+		}
 	case isAuthStatus(response.StatusCode()):
 		return nil, nil, s.authError(response.StatusCode(), apiErr)
 	case response.StatusCode() >= http.StatusInternalServerError:
@@ -145,26 +147,11 @@ func (s *Service) broadcast(ctx context.Context, efBytes []byte) (_ *TXInfo, _ *
 	}
 }
 
-// parseRetryAfter parses a Retry-After header value: either an integer number of
-// seconds or an HTTP date. It defaults to 5s when the header is absent or unparseable.
+// parseRetryAfter parses a Retry-After header value, defaulting to 5s when the header
+// is absent, unparseable or a date not in the future.
 func parseRetryAfter(header string) time.Duration {
-	header = strings.TrimSpace(header)
-	if header == "" {
-		return defaultRetryAfter
-	}
-	if seconds, err := strconv.Atoi(header); err == nil {
-		if seconds < 0 {
-			return defaultRetryAfter
-		}
-		return time.Duration(seconds) * time.Second
-	}
-	if date, err := http.ParseTime(header); err == nil {
-		if until := time.Until(date); until > 0 {
-			return until
-		}
-		// an HTTP date in the past (or "now") usually means clock skew - fall back
-		// to the default instead of retrying immediately with 0.
-		return defaultRetryAfter
+	if wait, ok := httpx.ParseRetryAfter(header); ok {
+		return wait
 	}
 	return defaultRetryAfter
 }

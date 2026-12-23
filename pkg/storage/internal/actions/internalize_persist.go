@@ -189,6 +189,8 @@ func (in *internalize) broadcastInternalized(ctx context.Context, userID int, ve
 		slog.String("txID", verified.txID),
 	)
 
+	// The internalize caller waits on this broadcast, as in a non-delayed process.
+	ctx = wdk.WithBroadcastWaitLimit(ctx, interactiveBroadcastWaitLimit)
 	reviewResults, err := in.process.BackgroundBroadcast(ctx, verified.beef, []string{verified.txID})
 	if err != nil {
 		in.logger.WarnContext(

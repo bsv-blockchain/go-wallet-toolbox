@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/universal-test-vectors/pkg/testabilities"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -94,10 +97,27 @@ func doubleSpendHintResponse(txID string) func() (*wdk.PostedTxID, error) {
 	}
 }
 
+// backpressureResponse is Arcade's 503: it is overloaded.
 func backpressureResponse(retryAfter time.Duration) func() (*wdk.PostedTxID, error) {
 	return func() (*wdk.PostedTxID, error) {
-		return nil, &arcade.BackpressureError{RetryAfter: retryAfter}
+		return nil, &arcade.BackpressureError{RetryAfter: retryAfter, StatusCode: http.StatusServiceUnavailable}
 	}
+}
+
+// rateLimitedResponse is Arcade's 429: this wallet is over its rate limit.
+func rateLimitedResponse(retryAfter time.Duration) func() (*wdk.PostedTxID, error) {
+	return func() (*wdk.PostedTxID, error) {
+		return nil, &arcade.BackpressureError{RetryAfter: retryAfter, StatusCode: http.StatusTooManyRequests}
+	}
+}
+
+// repeat returns n copies of response.
+func repeat(n int, response func() (*wdk.PostedTxID, error)) []func() (*wdk.PostedTxID, error) {
+	responses := make([]func() (*wdk.PostedTxID, error), n)
+	for i := range responses {
+		responses[i] = response
+	}
+	return responses
 }
 
 type routerFixture struct {
@@ -129,9 +149,11 @@ func newRouterFixture(t *testing.T, failureThreshold uint) *routerFixture {
 		primary:             f.primary.target(),
 		breaker:             f.breaker,
 		maxBackpressureWait: defaultMaxBackpressureWait,
-		sleep: func(_ context.Context, d time.Duration) {
-			f.sleeps = append(f.sleeps, d)
-		},
+		gate:                newTestGate(func() time.Time { return *f.clock }),
+	}
+	f.router.gate.sleep = func(_ context.Context, d time.Duration) {
+		f.sleeps = append(f.sleeps, d)
+		f.advanceClock(d)
 	}
 	return f
 }
@@ -294,21 +316,19 @@ func TestBroadcastRouterBackpressureWaitIsBounded(t *testing.T) {
 	require.NoError(t, results[0].Error)
 }
 
-func TestBroadcastRouterSecondBackpressureFailsOver(t *testing.T) {
-	// given: primary applies backpressure twice in a row
+func TestBroadcastRouterBackpressureOutlivingBackoffFailsOver(t *testing.T) {
+	// given: primary stays overloaded (503) through every retry
 	given := newRouterFixture(t, 3)
-	given.primary.responses = []func() (*wdk.PostedTxID, error){
-		backpressureResponse(2 * time.Second),
-		backpressureResponse(2 * time.Second),
-	}
+	given.primary.responses = repeat(5, backpressureResponse(0))
 	failover := &fakeTarget{name: testFailoverName, responses: []func() (*wdk.PostedTxID, error){successResponse()}}
 	given.withFailovers(failover)
 
 	// when:
 	results := given.broadcast()
 
-	// then: only one sleep (the retry is not slept on again), then failover
-	assert.Equal(t, []time.Duration{2 * time.Second}, given.sleeps)
+	// then: exponential backoff until the next pause would outlast the 30s budget, then failover
+	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}, given.sleeps)
+	assert.Equal(t, 5, given.primary.calls)
 	require.Len(t, results, 2)
 	assert.Equal(t, "Arcade", results[0].Name)
 	require.Error(t, results[0].Error)
@@ -319,6 +339,85 @@ func TestBroadcastRouterSecondBackpressureFailsOver(t *testing.T) {
 	assert.Equal(t, circuitbreaker.StateClosed, given.breaker.State())
 }
 
+func TestBroadcastRouterBackoffNeverShorterThanRetryAfter(t *testing.T) {
+	// given: Arcade asks for 3s each time, then accepts
+	given := newRouterFixture(t, 1)
+	given.primary.responses = append(repeat(3, rateLimitedResponse(3*time.Second)), successResponse())
+
+	// when:
+	results := given.broadcast()
+
+	// then: Retry-After wins until the exponential step outgrows it
+	assert.Equal(t, []time.Duration{3 * time.Second, 3 * time.Second, 4 * time.Second}, given.sleeps)
+	require.Len(t, results, 1)
+	require.NoError(t, results[0].Error)
+}
+
+func TestBroadcastRouterRateLimitDoesNotTripBreakerOrFailOver(t *testing.T) {
+	// given: failure threshold 1 - a single recorded failure would open the circuit
+	given := newRouterFixture(t, 1)
+	// and: primary answers 429 through every retry
+	given.primary.responses = repeat(5, rateLimitedResponse(0))
+	failover := &fakeTarget{name: testFailoverName}
+	given.withFailovers(failover)
+
+	// when:
+	results := given.broadcast()
+
+	// then: the router backed off until the next pause would outlast the 30s budget, then
+	// gave up with a single retryable error result
+	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}, given.sleeps)
+	require.Len(t, results, 1)
+	assert.Equal(t, "Arcade", results[0].Name)
+	var backpressure *arcade.BackpressureError
+	require.ErrorAs(t, results[0].Error, &backpressure)
+	assert.True(t, backpressure.RateLimited())
+
+	// and: no failover, and the circuit stays closed
+	assert.Zero(t, failover.calls)
+	assert.Equal(t, circuitbreaker.StateClosed, given.breaker.State())
+}
+
+func TestBroadcastRouterInteractiveBroadcastDoesNotWaitOutALongPause(t *testing.T) {
+	// given: a caller waiting on the broadcast allows only 3s of backpressure
+	given := newRouterFixture(t, 1)
+	ctx := wdk.WithBroadcastWaitLimit(t.Context(), 3*time.Second)
+	given.primary.responses = []func() (*wdk.PostedTxID, error){rateLimitedResponse(10 * time.Second)}
+	failover := &fakeTarget{name: testFailoverName}
+	given.withFailovers(failover)
+
+	// when:
+	results := given.router.broadcast(ctx, testBroadcastTx(), testBroadcastTxID)
+
+	// then: no wait at all - the 10s pause is past the caller's limit
+	assert.Empty(t, given.sleeps)
+	assert.Equal(t, 1, given.primary.calls)
+	require.Len(t, results, 1)
+	var backpressure *arcade.BackpressureError
+	require.ErrorAs(t, results[0].Error, &backpressure)
+	assert.True(t, backpressure.RateLimited())
+
+	// and: no failover, circuit closed
+	assert.Zero(t, failover.calls)
+	assert.Equal(t, circuitbreaker.StateClosed, given.breaker.State())
+}
+
+func TestBroadcastRouterPauseHoldsBackTheNextBroadcast(t *testing.T) {
+	// given: the first broadcast is rate limited for 5s and gives up within its 3s limit
+	given := newRouterFixture(t, 1)
+	given.primary.responses = []func() (*wdk.PostedTxID, error){rateLimitedResponse(5 * time.Second), successResponse()}
+	given.router.broadcast(wdk.WithBroadcastWaitLimit(t.Context(), 3*time.Second), testBroadcastTx(), testBroadcastTxID)
+	require.Empty(t, given.sleeps)
+
+	// when: another broadcast comes right after
+	results := given.broadcast()
+
+	// then: it waited out the shared pause before posting
+	assert.Equal(t, []time.Duration{5 * time.Second}, given.sleeps)
+	require.Len(t, results, 1)
+	require.NoError(t, results[0].Error)
+}
+
 func TestBroadcastRouterCancelledDuringBackpressureDoesNotRetryOrTripBreaker(t *testing.T) {
 	// given: failure threshold 1 - a single recorded failure would open the circuit
 	given := newRouterFixture(t, 1)
@@ -327,7 +426,7 @@ func TestBroadcastRouterCancelledDuringBackpressureDoesNotRetryOrTripBreaker(t *
 	given.primary.responses = []func() (*wdk.PostedTxID, error){backpressureResponse(5 * time.Second)}
 
 	// and: the caller goes away while the router honors the Retry-After hint
-	given.router.sleep = func(_ context.Context, d time.Duration) {
+	given.router.gate.sleep = func(_ context.Context, d time.Duration) {
 		given.sleeps = append(given.sleeps, d)
 		cancel()
 	}
@@ -600,4 +699,25 @@ func TestBroadcastRouterFoldedFailoverResults(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPostFromBEEFStopsAtTheRateLimit(t *testing.T) {
+	// given: a parent and its child in one BEEF, and Arcade over its rate limit
+	given := newRouterFixture(t, 1)
+	given.router.maxBackpressureWait = time.Millisecond
+	given.primary.responses = []func() (*wdk.PostedTxID, error){rateLimitedResponse(time.Minute)}
+	parent := testabilities.GivenTX().WithInput(100).WithP2PKHOutput(99).TX()
+	child := testabilities.GivenTX().WithInputFromUTXO(parent, 0).WithP2PKHOutput(98).TX()
+	beef, err := transaction.NewBeefFromTransaction(child)
+	require.NoError(t, err)
+	services := &WalletServices{logger: logging.NewTestLogger(t), broadcastRouter: given.router}
+
+	// when:
+	results, err := services.PostFromBEEF(t.Context(), beef, []string{parent.TxID().String(), child.TxID().String()})
+
+	// then: the child does not go out ahead of the parent
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.ErrorIs(t, results[0].Error, wdk.ErrBroadcastRateLimited)
+	assert.Equal(t, 1, given.primary.calls)
 }

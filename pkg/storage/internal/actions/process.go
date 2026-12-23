@@ -36,6 +36,10 @@ import (
 
 const transactionBatchLength = 16
 
+// interactiveBroadcastWaitLimit bounds how long a broadcast the caller waits on may be
+// held while the broadcaster applies backpressure (HTTP 429/503).
+const interactiveBroadcastWaitLimit = 3 * time.Second
+
 type process struct {
 	postMu                sync.Mutex
 	activePosts           map[string]int
@@ -182,7 +186,13 @@ func (p *process) Process(ctx context.Context, userID int, args *wdk.ProcessActi
 		slog.Bool("isDelayed", args.IsDelayed),
 	)
 
-	result, err = p.broadcastTxs(ctx, txIDs, args.IsDelayed, release, false)
+	broadcastCtx := ctx
+	if !args.IsDelayed {
+		// the caller waits on this broadcast: do not hold it through a long broadcaster
+		// backpressure pause, leave the tx for a retry instead.
+		broadcastCtx = wdk.WithBroadcastWaitLimit(ctx, interactiveBroadcastWaitLimit)
+	}
+	result, err = p.broadcastTxs(broadcastCtx, txIDs, args.IsDelayed, release, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1204,11 +1214,22 @@ func (p *process) BackgroundBroadcast(ctx context.Context, beef *transaction.Bee
 	p.confirmDoubleSpends(ctx, aggregated)
 
 	bResults := make([]wdk.ReviewActionResult, 0, len(txIDs))
+	postedTxIDs := make([]string, 0, len(txIDs))
 	for _, broadcastedTxID := range txIDs {
 		aggBroadcastResult, ok := aggregated[broadcastedTxID]
 		if !ok {
 			return nil, fmt.Errorf("no broadcast result found for txID %s", broadcastedTxID)
 		}
+
+		if rateLimited, ok := rateLimitedResult(aggBroadcastResult, results.ServiceErrors(), txReferencesLookup[broadcastedTxID], txLabelsLookup[broadcastedTxID]); ok {
+			// Not posted, so there is nothing to record: the claim already left it sending. It
+			// may come back here many times before the limit lets it through, so it must not
+			// collect attempts or history notes meanwhile.
+			p.logger.InfoContext(ctx, "broadcaster rate limit reached, transaction still waiting to be sent", slog.String("txID", broadcastedTxID))
+			bResults = append(bResults, rateLimited)
+			continue
+		}
+		postedTxIDs = append(postedTxIDs, broadcastedTxID)
 
 		var (
 			reviewActionResult wdk.ReviewActionResult
@@ -1243,9 +1264,28 @@ func (p *process) BackgroundBroadcast(ctx context.Context, beef *transaction.Bee
 	// Under-counting on a crash mid-post is the conservative direction: ApplyProofTimeouts then
 	// fires later, never earlier. (The foreground broadcastTxs path bumps before its PostFromBEEF
 	// because it is synchronous in the caller goroutine and so cannot race this way.)
-	if err = p.knownTxRepo.IncreaseKnownTxAttemptsForTxIDs(ctx, txIDs); err != nil {
+	if len(postedTxIDs) == 0 {
+		return bResults, nil
+	}
+	if err = p.knownTxRepo.IncreaseKnownTxAttemptsForTxIDs(ctx, postedTxIDs); err != nil {
 		return nil, fmt.Errorf("failed to increase known tx attempts in background broadcast: %w", err)
 	}
 
 	return bResults, nil
+}
+
+// rateLimitedResult returns the result of a transaction the broadcaster's rate limit kept from
+// being posted, and false for any other outcome.
+func rateLimitedResult(aggBroadcastResult *wdk.AggregatedPostedTxID, serviceErrors map[string]error, reference string, labels []string) (wdk.ReviewActionResult, bool) {
+	if aggBroadcastResult.Status != wdk.AggregatedPostedTxIDServiceError {
+		return wdk.ReviewActionResult{}, false
+	}
+	result := wdk.ReviewActionResult{
+		TxID:      primitives.TXIDHexString(aggBroadcastResult.TxID),
+		Status:    wdk.ReviewActionResultStatusServiceError,
+		Errors:    wdk.ReviewActionErrors(serviceErrors),
+		Reference: reference,
+		Labels:    labels,
+	}
+	return result, result.RateLimited()
 }

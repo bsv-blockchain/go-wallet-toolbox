@@ -310,6 +310,7 @@ Each failure point below falls into one of four categories:
 | F3 | A1 `SignAction` never called | caller crash | CALLER-RETRY | C3 → `aborted` | inputs restored; no event is published for the abort |
 | F4 | B1 queue full / restart / parent wait expired | in-memory loss | AUTO-RETRY (C1) | as P | none (overflow metric exists) |
 | F5 | P transport / service error | Arcade or fallbacks down | AUTO-RETRY (C1, breaker C5) | `sending` until accepted | retried by C1; the breaker (C5) switches back to Arcade when it recovers |
+| F5a | P Arcade rate limit (429) | wallet over its Arcade quota | AUTO-RETRY (shared pause, then the broadcast queue or C1) | `sending` until accepted | every broadcast pauses (≥ `Retry-After`, doubling, ≤ 30 s, then one post at a time until ten in a row are accepted); a broadcast waits ≤ 30 s (3 s when the caller waits on it); no breaker failure and no failover; then a delayed tx is requeued without an event or an attempt, one the caller waited on is retried by C1; a C1 sweep stops at the first rate-limited batch |
 | F6 | P "missing inputs" without evidence | parent not propagated, **or parent rejected** | AUTO-RETRY | `sending`, retried by C1 | treated as propagation lag, so it is kept retryable rather than failed |
 | F7 | P confirmed double spend / invalid | bug or conflict | PERMANENT-REJECT | `doubleSpend`/`invalidTx` + `failed` | inputs stay spent; created outputs not spendable; `TxBroadcasted` when the event channel is configured |
 | F8 | A2 post error | broadcaster down | AUTO-RETRY (C1) | as P | none |

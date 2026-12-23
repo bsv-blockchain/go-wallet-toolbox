@@ -307,6 +307,51 @@ func TestPostFromBEEF_BroadcastFailures(t *testing.T) {
 		assert.Equal(t, defs.WhatsOnChainServiceName, response[3].Name)
 		assertSingleResultHasSuccess(t, response[3])
 	})
+
+	t.Run("services with broadcast disabled are skipped by the failover chain", func(t *testing.T) {
+		// given: no Arcade responder (transport failure); TAAL and GorillaPool ARC would
+		// accept, but their broadcast is disabled
+		given := testservices.GivenServices(t)
+		given.ARC().IsUpAndRunning()
+		given.WhatsOnChain().WillAlwaysReturnPostBEEFSuccess(childTxID)
+
+		services := given.Services().Config(func(cfg *defs.WalletServices) {
+			cfg.ArcConfig.DisableBroadcast = true
+			cfg.ArcGorillaPoolConfig.DisableBroadcast = true
+		}).New()
+
+		// when:
+		response, err := services.PostFromBEEF(t.Context(), beef, txids)
+
+		// then: the chain goes from Arcade straight to WhatsOnChain
+		require.NoError(t, err)
+		require.Len(t, response, 2)
+		assert.Equal(t, defs.ArcadeServiceName, response[0].Name)
+		require.Error(t, response[0].Error)
+		assert.Equal(t, defs.WhatsOnChainServiceName, response[1].Name)
+		assertSingleResultHasSuccess(t, response[1])
+	})
+
+	t.Run("no failover when every other broadcaster has broadcast disabled", func(t *testing.T) {
+		// given: no Arcade responder; WhatsOnChain would accept, but it is for lookups only
+		given := testservices.GivenServices(t)
+		given.WhatsOnChain().WillAlwaysReturnPostBEEFSuccess(childTxID)
+
+		services := given.Services().Config(func(cfg *defs.WalletServices) {
+			cfg.ArcConfig.DisableBroadcast = true
+			cfg.ArcGorillaPoolConfig.DisableBroadcast = true
+			cfg.WhatsOnChain.DisableBroadcast = true
+		}).New()
+
+		// when:
+		response, err := services.PostFromBEEF(t.Context(), beef, txids)
+
+		// then: only the Arcade failure is reported, the tx stays retryable
+		require.NoError(t, err)
+		require.Len(t, response, 1)
+		assert.Equal(t, defs.ArcadeServiceName, response[0].Name)
+		require.Error(t, response[0].Error)
+	})
 }
 
 func groupResultsByService(results wdk.PostFromBeefResult) map[string][]*wdk.PostFromBEEFServiceResult {

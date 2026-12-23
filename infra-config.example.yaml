@@ -175,6 +175,7 @@ wallet_services:
     callback_token: ""
     callback_url: ""
     deployment_id: ""
+    disable_broadcast: false
     enabled: true
     token: mainnet_abc
     url: https://arc.taal.com
@@ -185,6 +186,7 @@ wallet_services:
     url: http://localhost:8080
   bitails:
     api_key: ""
+    disable_broadcast: false
     enabled: false
     script_hash_history_page_limit: 100
   chaintracks:
@@ -213,6 +215,7 @@ wallet_services:
       rates: 47.52
       timestamp: {}
     bsv_update_interval: 15m0s
+    disable_broadcast: false
     enabled: true
     root_for_height_retries: 3
     root_for_height_retry_interval: 1s
