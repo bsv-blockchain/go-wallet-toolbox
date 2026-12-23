@@ -399,7 +399,8 @@ func (f *syncFixture) givenCandidates(txIDs ...string) {
 	}
 }
 
-// givenCandidatesOnEveryRun is givenCandidates for every run, not only the first one.
+// givenCandidatesOnEveryRun is givenCandidates for every run, not only the first one: each run
+// gets the candidates after its cursor, in keyset order, as the repo serves them.
 func (f *syncFixture) givenCandidatesOnEveryRun(txIDs ...string) {
 	txs := make([]*entity.KnownTxForStatusSync, 0, len(txIDs))
 	for i, txID := range txIDs {
@@ -409,8 +410,25 @@ func (f *syncFixture) givenCandidatesOnEveryRun(txIDs ...string) {
 		if after == nil {
 			return txs
 		}
-		return nil
+		var page []*entity.KnownTxForStatusSync
+		for _, tx := range txs {
+			if tx.CreatedAt.After(after.CreatedAt) || (tx.CreatedAt.Equal(after.CreatedAt) && tx.TxID > after.TxID) {
+				page = append(page, tx)
+			}
+		}
+		return page
 	}
+}
+
+// runWithDeadline runs one pass step from the cursor with a short deadline, so a hanging lookup
+// is cut off quickly, and returns where the next run continues.
+func (f *syncFixture) runWithDeadline(t *testing.T, after *entity.KnownTxSyncCursor) *entity.KnownTxSyncCursor {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	_, next, err := f.runFrom(ctx, after)
+	require.NoError(t, err)
+	return next
 }
 
 // givenMined makes the network report the tx deep enough and serve its merkle path, and gives

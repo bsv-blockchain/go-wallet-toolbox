@@ -524,10 +524,12 @@ func (s *synchronizeTxStatuses) doSynchronizeTxStatuses(ctx context.Context, hei
 		return nil, nil, s.finishWithoutSync(ctx)
 	}
 
-	txStatuses, firstUnstarted, err := s.syncCandidates(ctx, heightForCheck, statuses, txsToSync)
+	stalled := s.getStalledCandidate(ctx)
+	txStatuses, firstUnstarted, err := s.syncCandidates(ctx, heightForCheck, statuses, txsToSync, stallBefore(stalled, txsToSync))
 	if err != nil {
 		return txStatuses, nil, err
 	}
+	s.recordStall(ctx, stalled, stallAfter(stalled, txsToSync, firstUnstarted))
 
 	switch {
 	case firstUnstarted != "":
@@ -557,7 +559,7 @@ func cursorBefore(txs []*entity.KnownTxForStatusSync, txID string, runStart *ent
 // counts a failed attempt for the rest and applies the proof timeouts.
 // firstUnstarted names the first tx the run had no time left to look up ("" when it got to
 // all of them).
-func (s *synchronizeTxStatuses) syncCandidates(ctx context.Context, heightForCheck uint, statuses []wdk.ProvenTxReqStatus, candidates []*entity.KnownTxForStatusSync) (_ []wdk.TxSynchronizedStatus, firstUnstarted string, _ error) {
+func (s *synchronizeTxStatuses) syncCandidates(ctx context.Context, heightForCheck uint, statuses []wdk.ProvenTxReqStatus, candidates []*entity.KnownTxForStatusSync, giveUpOn string) (_ []wdk.TxSynchronizedStatus, firstUnstarted string, _ error) {
 	txsToSync, absentTxIDs, err := s.filterTxsByConfirmationDepth(ctx, candidates)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to filter txs by confirmation depth: %w", err)
@@ -584,7 +586,7 @@ func (s *synchronizeTxStatuses) syncCandidates(ctx context.Context, heightForChe
 
 	// From here on every return carries txStatuses: each entry is already committed as mined,
 	// and a completed tx is never selected again, so dropping it would lose its event for good.
-	txStatuses, failedAttempts, firstUnstarted, err := s.proveTxs(ctx, txsToSync, heightForCheck, lookups)
+	txStatuses, failedAttempts, firstUnstarted, err := s.proveTxs(ctx, txsToSync, heightForCheck, lookups, giveUpOn)
 	if err != nil {
 		return txStatuses, "", err
 	}

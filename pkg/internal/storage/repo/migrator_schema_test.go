@@ -39,3 +39,17 @@ func TestMigrationCreatesUserUTXOBasketNameIndex(t *testing.T) {
 	}
 	t.Fatal("basket_name column not found")
 }
+
+// check_for_proofs pages through the txs due for a proof check with a status filter and a
+// keyset in (created_at, tx_id) order. Without an index covering all three, each page sorts the
+// whole matching backlog, which grows with exactly the backlog the poll is there to drain.
+
+func TestMigrationCreatesKnownTxStatusSyncIndex(t *testing.T) {
+	// given:
+	db, cleanup := dbfixtures.TestDatabase(t) // Migrate already ran inside
+	defer cleanup()
+
+	// then:
+	require.True(t, db.DB.Migrator().HasIndex(&models.KnownTx{}, "idx_known_txes_status_created_at_tx_id"),
+		"(status, created_at, tx_id) index missing — check_for_proofs sorts the whole backlog on every page")
+}
