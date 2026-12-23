@@ -365,14 +365,24 @@ func (bb *BackgroundBroadcaster) process(item broadcastItem) {
 
 	// The per-tx outcome is logged by the broadcast handler, under this context.
 	ctx := trace.ContextWithSpanContext(bb.ctx, item.spanCtx)
-	if err := bb.broadcast(ctx, &item); err != nil {
+	rateLimited, err := bb.broadcast(ctx, &item)
+	if err != nil {
 		bb.logger.ErrorContext(ctx, "Failed to broadcast transaction", "error", err, "txIDs", item.txIDs)
 		// The failed transactions stay waiting in the database and the send_waiting
 		// cron retries them; their children follow them there.
 		bb.deferChildrenOf(item.txIDs)
 		return
 	}
-	bb.markPostedAndRelease(item.txIDs)
+	bb.markPostedAndRelease(slices.DeleteFunc(slices.Clone(item.txIDs), func(txID string) bool {
+		return slices.Contains(rateLimited, txID)
+	}))
+	if len(rateLimited) > 0 {
+		// Not posted, and no outcome yet: they go back to the queue, and their children
+		// stay parked. The broadcast itself waits for the rate limit, so this does not spin.
+		bb.logger.InfoContext(ctx, "broadcaster rate limit reached, requeueing transactions", "txIDs", rateLimited)
+		item.txIDs = rateLimited
+		bb.requeue([]broadcastItem{item})
+	}
 }
 
 // park holds the item under the first unconfirmed parent it spends that has not
@@ -684,7 +694,9 @@ func (bb *BackgroundBroadcaster) parentWaitLocked(parentID string) time.Duration
 	return bb.sizing.unknownParentWait()
 }
 
-func (bb *BackgroundBroadcaster) broadcast(ctx context.Context, item *broadcastItem) (err error) {
+// broadcast posts the item and publishes the outcome of each of its transactions. The ones
+// kept back by the broadcaster's rate limit have no outcome; they are returned instead.
+func (bb *BackgroundBroadcaster) broadcast(ctx context.Context, item *broadcastItem) (rateLimited []string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("recovered from panic during broadcast: %v", r)
@@ -693,14 +705,18 @@ func (bb *BackgroundBroadcaster) broadcast(ctx context.Context, item *broadcastI
 
 	results, err := bb.broadcastHandler.BackgroundBroadcast(ctx, item.beef, item.txIDs)
 	if err != nil {
-		return fmt.Errorf("failed to broadcast beef: %w", err)
-	}
-
-	if bb.txBroadcastedEvents == nil || results == nil {
-		return nil
+		return nil, fmt.Errorf("failed to broadcast beef: %w", err)
 	}
 
 	for _, res := range results {
+		if res.RateLimited() {
+			rateLimited = append(rateLimited, res.TxID.String())
+			continue
+		}
+		if bb.txBroadcastedEvents == nil {
+			continue
+		}
+
 		msg := wdk.CurrentTxStatus{
 			TxID:      res.TxID.String(),
 			Status:    res.Status.ToStandardizedStatus(),
@@ -719,5 +735,5 @@ func (bb *BackgroundBroadcaster) broadcast(ctx context.Context, item *broadcastI
 		bb.txBroadcastedEvents.Publish(msg)
 	}
 
-	return nil
+	return rateLimited, nil
 }

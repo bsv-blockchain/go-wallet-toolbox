@@ -175,8 +175,41 @@ quota. To use your own key's quota, set `wallet_services.arcade.api_key` (env:
 
 A refused key (HTTP 401/403) is a service failure, never a verdict on the transaction: the
 broadcast fails over to the next broadcaster (or stays queued for retry when Arcade is the only
-one), and the error names the key as the cause. A 429 is handled as backpressure and honors
-`Retry-After`.
+one), and the error names the key as the cause.
+
+A 429 (rate limit) or 503 (Arcade overloaded) on broadcast is backpressure, and it pauses every
+broadcast of the wallet, not only the one that got it: no post goes to Arcade before the pause
+ends. The pause is never shorter than `Retry-After` and doubles while Arcade keeps pushing back
+(1 s, 2 s, 4 s, ... plus jitter, at most 30 s). After a pause posts go out one at a time, until
+Arcade has accepted ten in a row. A broadcast waits for Arcade at most 30 s in total, and only
+3 s when the caller waits on it (a non-delayed `createAction`/`signAction`, `internalizeAction`).
+
+A 429 never counts against the circuit breaker and never fails over. When the wait runs out, a
+delayed transaction goes back to the broadcast queue, without a status event or a counted attempt;
+one the caller waited on is reported as `sending` and is retried by the monitor. A 503 that
+outlives the wait is a service failure and fails over.
+
+#### Lookup-only services
+
+`disable_broadcast: true` on `arc`, `arc_gorillapool`, `whats_on_chain` or `bitails` keeps that
+service out of every broadcast path (the Arcade failover chain and the broadcast queues) while it
+still serves lookups such as merkle proofs, raw transactions and statuses. For example, to
+broadcast only through Arcade and use WhatsOnChain for proofs:
+
+```yaml
+wallet_services:
+  arc:
+    disable_broadcast: true
+  arc_gorillapool:
+    disable_broadcast: true
+  whats_on_chain:
+    disable_broadcast: true
+  bitails:
+    disable_broadcast: true
+```
+
+With every other broadcaster disabled, a broadcast that Arcade cannot take stays queued for a
+retry instead of failing over.
 
 <br>
 

@@ -22,6 +22,9 @@ type ARC struct {
 	CallbackURL string `mapstructure:"callback_url"`
 	// CallbackToken is the token used for authentication in the callback URL.
 	CallbackToken string `mapstructure:"callback_token"`
+	// DisableBroadcast keeps the service out of every broadcast path (the Arcade failover
+	// chain and the broadcast queues); it is still used for lookups such as merkle proofs.
+	DisableBroadcast bool `mapstructure:"disable_broadcast"`
 }
 
 // Validate checks if the ARC configuration is valid.

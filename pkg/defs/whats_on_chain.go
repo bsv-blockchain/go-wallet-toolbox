@@ -24,6 +24,10 @@ type WhatsOnChain struct {
 	// the limit WhatsOnChain applies to requests without an API key. With an API key the
 	// value should be set to the limit of the purchased plan (e.g. 10).
 	RequestsPerSecond float64 `mapstructure:"requests_per_second"`
+
+	// DisableBroadcast keeps the service out of every broadcast path (the Arcade failover
+	// chain and the broadcast queues); it is still used for lookups such as merkle proofs.
+	DisableBroadcast bool `mapstructure:"disable_broadcast"`
 }
 
 // Validate checks if the WhatsOnChain configuration is valid

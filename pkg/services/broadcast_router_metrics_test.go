@@ -61,6 +61,28 @@ func TestBroadcastRouterRecordsCallMetrics(t *testing.T) {
 	assert.Equal(t, int64(1), failovers()-failoversBefore)
 }
 
+func TestBroadcastRouterSeparatesRateLimitFromBackpressure(t *testing.T) {
+	// given: Arcade answers 429, then 503, then accepts
+	given := newRouterFixture(t, 3)
+	given.primary.name = "Arcade-rate-limit-metrics"
+	given.primary.responses = []func() (*wdk.PostedTxID, error){
+		rateLimitedResponse(0), backpressureResponse(0), successResponse(),
+	}
+	given.router.primary = given.primary.target()
+
+	attempts := func(outcome string) int64 {
+		return metricPoint(t, "wallet.broadcast.duration_seconds", attrs("service", "Arcade-rate-limit-metrics", "outcome", outcome))
+	}
+	rateLimitedBefore, backpressureBefore := attempts("rate_limited"), attempts("backpressure")
+
+	// when:
+	given.broadcast()
+
+	// then: each kind of slow-down is counted under its own outcome
+	assert.Equal(t, int64(1), attempts("rate_limited")-rateLimitedBefore)
+	assert.Equal(t, int64(1), attempts("backpressure")-backpressureBefore)
+}
+
 func TestBroadcastRouterCountsOpenCircuitFailover(t *testing.T) {
 	// given: the circuit opens after one primary failure
 	given := newRouterFixture(t, 1)

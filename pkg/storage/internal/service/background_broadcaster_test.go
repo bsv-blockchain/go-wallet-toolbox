@@ -392,3 +392,42 @@ func TestBackgroundBroadcaster_StopHonoursCallerContextWhileSubscriberIsNotReadi
 		})
 	}
 }
+
+// rateLimitedBroadcaster reports the first calls as rate limited, then accepts everything.
+type rateLimitedBroadcaster struct {
+	mockBroadcaster
+
+	limitedCalls int64
+}
+
+func (b *rateLimitedBroadcaster) BackgroundBroadcast(_ context.Context, _ *transaction.Beef, txIDs []string) ([]wdk.ReviewActionResult, error) {
+	result := wdk.ReviewActionResult{TxID: primitives.TXIDHexString(txIDs[0]), Status: wdk.ReviewActionResultStatusSuccess}
+	if b.called.Add(1) <= b.limitedCalls {
+		result.Status = wdk.ReviewActionResultStatusServiceError
+		result.Errors = wdk.ReviewActionErrors{"Arcade": wdk.ErrBroadcastRateLimited}
+	}
+	return []wdk.ReviewActionResult{result}, nil
+}
+
+func TestBackgroundBroadcaster_RequeuesRateLimitedTxWithoutAnEvent(t *testing.T) {
+	// given: a broadcaster over its rate limit for the first two posts
+	broadcast := &rateLimitedBroadcaster{limitedCalls: 2}
+	events := make(chan wdk.CurrentTxStatus, 10)
+	logger, _ := loggerForTestBroadcaster()
+	bb := service.NewBackgroundBroadcaster(t.Context(), logger, broadcast, events, service.Sizing{})
+	bb.Start()
+
+	// when:
+	txSpec := testvectors.GivenTX().WithInput(100).WithP2PKHOutput(99)
+	beef, err := transaction.NewBeefFromTransaction(txSpec.TX())
+	require.NoError(t, err)
+	require.True(t, bb.Add(t.Context(), beef, []string{txSpec.ID().String()}))
+	broadcast.waitForBroadcastCalls(t, 3)
+	bb.Stop(t.Context())
+
+	// then: the only event is the success
+	require.Len(t, events, 1)
+	event := <-events
+	assert.Equal(t, wdk.ReviewActionResultStatusSuccess.ToStandardizedStatus(), event.Status)
+	assert.Nil(t, event.Error)
+}

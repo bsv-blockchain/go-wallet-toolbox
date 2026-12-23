@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,7 +15,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/logging"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/services/internal/arcade"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/services/internal/httpx"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 )
 
@@ -244,7 +247,9 @@ func TestAPIKeyRefused(t *testing.T) {
 func TestRateLimited(t *testing.T) {
 	t.Run("429 on broadcast is backpressure honoring Retry-After, not a tx rejection", func(t *testing.T) {
 		// given: arcade's quota response (services/ratelimit)
+		var requests atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
 			w.Header().Set("Retry-After", "17")
 			w.Header().Set("X-RateLimit-Reason", "quota")
 			writeJSON(t, w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
@@ -252,7 +257,8 @@ func TestRateLimited(t *testing.T) {
 		t.Cleanup(server.Close)
 		config := defaultConfig(server.URL)
 		config.APIKey = testAPIKey
-		service := newService(t, config)
+		// and: the production client, which retries 429 for every other service
+		service := arcade.New(logging.NewTestLogger(t), httpx.NewRestyClientFactory().New(), config)
 
 		// when:
 		posted, err := service.PostEF(t.Context(), testEFHex, testTxID)
@@ -262,6 +268,33 @@ func TestRateLimited(t *testing.T) {
 		var backpressure *arcade.BackpressureError
 		require.ErrorAs(t, err, &backpressure)
 		assert.Equal(t, 17*time.Second, backpressure.RetryAfter)
+		assert.True(t, backpressure.RateLimited())
+
+		// and: the HTTP client did not retry it - the broadcast router owns the backoff
+		assert.Equal(t, int32(1), requests.Load())
+	})
+
+	t.Run("429 on a status lookup is still retried by the HTTP client", func(t *testing.T) {
+		// given: arcade limits the first lookup, then answers
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if requests.Add(1) == 1 {
+				writeJSON(t, w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
+				return
+			}
+			writeJSON(t, w, http.StatusOK, arcade.TXInfo{TxID: testTxID, TxStatus: arcade.StatusSeenOnNetwork})
+		}))
+		t.Cleanup(server.Close)
+		client := httpx.NewRestyClientFactory().New().SetRetryWaitTime(time.Millisecond).SetRetryMaxWaitTime(5 * time.Millisecond)
+		service := arcade.New(logging.NewTestLogger(t), client, defaultConfig(server.URL))
+
+		// when:
+		info, err := service.QueryTx(t.Context(), testTxID)
+
+		// then:
+		require.NoError(t, err)
+		assert.Equal(t, testTxID, info.TxID)
+		assert.Equal(t, int32(2), requests.Load())
 	})
 
 	t.Run("4xx other than auth and rate limiting is still a tx rejection", func(t *testing.T) {
