@@ -59,7 +59,7 @@ func (e *BackpressureError) RateLimited() bool {
 
 // Is makes a 429 match wdk.ErrBroadcastRateLimited, for callers outside the services.
 func (e *BackpressureError) Is(target error) bool {
-	return target == wdk.ErrBroadcastRateLimited && e.RateLimited() //nolint:errorlint // Is compares sentinels
+	return target == wdk.ErrBroadcastRateLimited && e.RateLimited()
 }
 
 // Error returns the error string; it's the implementation of the error interface.

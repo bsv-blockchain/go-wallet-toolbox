@@ -168,5 +168,5 @@ func equalJitter(d time.Duration) time.Duration {
 	if d <= 1 {
 		return d
 	}
-	return d + rand.N(d/2)
+	return d + rand.N(d/2) //nolint:gosec // retry jitter, not security
 }
