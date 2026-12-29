@@ -217,17 +217,26 @@ func (r *syncOutputRepo) RecreateSpentOutputs(_ context.Context, spendingTransac
 type syncKeyValueRepo struct {
 	data   map[string][]byte
 	getErr error
+	// getErrFor and setErrFor fail the access to single keys.
+	getErrFor map[string]error
+	setErrFor map[string]error
 }
 
 func (r *syncKeyValueRepo) Get(_ context.Context, key string) ([]byte, bool, error) {
 	if r.getErr != nil {
 		return nil, false, r.getErr
 	}
+	if err := r.getErrFor[key]; err != nil {
+		return nil, false, err
+	}
 	value, ok := r.data[key]
 	return value, ok, nil
 }
 
 func (r *syncKeyValueRepo) Set(_ context.Context, key string, value []byte) error {
+	if err := r.setErrFor[key]; err != nil {
+		return err
+	}
 	r.data[key] = value
 	return nil
 }
@@ -399,7 +408,8 @@ func (f *syncFixture) givenCandidates(txIDs ...string) {
 	}
 }
 
-// givenCandidatesOnEveryRun is givenCandidates for every run, not only the first one.
+// givenCandidatesOnEveryRun is givenCandidates for every run, not only the first one: each run
+// gets the candidates after its cursor, in keyset order, as the repo serves them.
 func (f *syncFixture) givenCandidatesOnEveryRun(txIDs ...string) {
 	txs := make([]*entity.KnownTxForStatusSync, 0, len(txIDs))
 	for i, txID := range txIDs {
@@ -409,8 +419,30 @@ func (f *syncFixture) givenCandidatesOnEveryRun(txIDs ...string) {
 		if after == nil {
 			return txs
 		}
-		return nil
+		var page []*entity.KnownTxForStatusSync
+		for _, tx := range txs {
+			if tx.CreatedAt.After(after.CreatedAt) || (tx.CreatedAt.Equal(after.CreatedAt) && tx.TxID > after.TxID) {
+				page = append(page, tx)
+			}
+		}
+		return page
 	}
+}
+
+// runWithDeadline runs one pass step from the cursor in which a hanging lookup is cut off after
+// about 300 ms, and returns where the next run continues.
+//
+// The run's clock lags, so to the run most of its time is already spent: 90% of the 87 s + 10 s
+// it sees ends 0.3 s from now, while the ctx itself lasts 10 s. With a short ctx deadline
+// instead, the 10% left for the bookkeeping is a few ms, which a loaded machine overruns.
+func (f *syncFixture) runWithDeadline(t *testing.T, after *entity.KnownTxSyncCursor) *entity.KnownTxSyncCursor {
+	t.Helper()
+	f.sync.now = func() time.Time { return time.Now().Add(-87 * time.Second) }
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	_, next, err := f.runFrom(ctx, after)
+	require.NoError(t, err)
+	return next
 }
 
 // givenMined makes the network report the tx deep enough and serve its merkle path, and gives

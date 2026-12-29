@@ -192,6 +192,96 @@ func TestDoSynchronizeTxStatuses_ACutOffLookupIsNotFoundOnlyByItsOwnAnswer(t *te
 	assert.Equal(t, syncCandidateAt("a", 0).CursorOf(), next)
 }
 
+// A lookup slower than the run's budget is cut off and not counted, and the next run starts
+// with it again. When that is the run's first candidate every time, the pass would never move:
+// after syncMaxStalledRuns runs in a row it counts as a failed attempt and the pass moves on.
+func TestDoSynchronizeTxStatuses_GivesUpOnAFirstCandidateCutOffRunAfterRun(t *testing.T) {
+	// given: the lookup of the first candidate never returns by itself
+	f := newSyncFixture(t)
+	f.sync.proofConcurrency = 2
+	f.givenCandidatesOnEveryRun("a", "b")
+	f.givenLookupHangs("a")
+	f.givenConfirmedButUnprovable("b", syncMerkleReply{err: wdk.ErrNotFoundError})
+
+	// when: the runs before the limit
+	var cursor *entity.KnownTxSyncCursor
+	for range syncMaxStalledRuns - 1 {
+		cursor = f.runWithDeadline(t, cursor)
+	}
+
+	// then: each one stays at the start of the pass and counts nothing
+	assert.Equal(t, &entity.KnownTxSyncCursor{}, cursor)
+	for _, bumped := range f.knownTx.attemptBumps {
+		assert.Empty(t, bumped)
+	}
+
+	// when: the run that reaches the limit
+	next := f.runWithDeadline(t, cursor)
+
+	// then: the stalled tx counts a failed attempt, so it is requeued in time, and the pass ends
+	assert.Equal(t, []string{"a", "b"}, f.knownTx.attemptBumps[len(f.knownTx.attemptBumps)-1])
+	assert.Nil(t, next)
+}
+
+func TestDoSynchronizeTxStatuses_ARunThatMovesOnResetsTheStalledCount(t *testing.T) {
+	// given: the first candidate is cut off one run short of the limit
+	f := newSyncFixture(t)
+	f.sync.proofConcurrency = 2
+	f.givenCandidatesOnEveryRun("a", "b")
+	f.givenLookupHangs("a")
+	f.givenConfirmedButUnprovable("b", syncMerkleReply{err: wdk.ErrNotFoundError})
+	var cursor *entity.KnownTxSyncCursor
+	for range syncMaxStalledRuns - 1 {
+		cursor = f.runWithDeadline(t, cursor)
+	}
+
+	// and: then a run gets past it
+	f.services.hangs["a"] = false
+	cursor = f.runWithDeadline(t, cursor)
+	require.Nil(t, cursor)
+
+	// when: it is cut off again, one run short of the limit
+	f.services.hangs["a"] = true
+	for range syncMaxStalledRuns - 1 {
+		cursor = f.runWithDeadline(t, cursor)
+	}
+
+	// then: the count started over, so it is not given up on yet
+	assert.Empty(t, f.knownTx.attemptBumps[len(f.knownTx.attemptBumps)-1])
+	assert.Equal(t, &entity.KnownTxSyncCursor{}, cursor)
+}
+
+func TestDoSynchronizeTxStatuses_AFailedStallEntryAccessOnlyLosesTheCount(t *testing.T) {
+	tests := map[string]func(kv *syncKeyValueRepo){
+		"the read fails":  func(kv *syncKeyValueRepo) { kv.getErrFor = map[string]error{stalledCandidateKey: errSyncBoom} },
+		"the write fails": func(kv *syncKeyValueRepo) { kv.setErrFor = map[string]error{stalledCandidateKey: errSyncBoom} },
+		"the entry is corrupt": func(kv *syncKeyValueRepo) {
+			kv.data[stalledCandidateKey] = []byte("{")
+			kv.setErrFor = map[string]error{stalledCandidateKey: errSyncBoom}
+		},
+	}
+	for name, breakEntry := range tests {
+		t.Run(name, func(t *testing.T) {
+			// given: a first candidate that is cut off every time
+			f := newSyncFixture(t)
+			f.givenCandidatesOnEveryRun("a")
+			f.givenLookupHangs("a")
+			breakEntry(f.kv)
+
+			// when: as many runs as would otherwise give up on it (each must end without an error)
+			var cursor *entity.KnownTxSyncCursor
+			for range syncMaxStalledRuns {
+				cursor = f.runWithDeadline(t, cursor)
+			}
+
+			// then: every run did its bookkeeping, and the tx is still not given up on
+			assert.Equal(t, make([][]string, syncMaxStalledRuns), f.knownTx.attemptBumps)
+			assert.Equal(t, syncMaxStalledRuns, f.knownTx.reviewCalls)
+			assert.Equal(t, &entity.KnownTxSyncCursor{}, cursor)
+		})
+	}
+}
+
 // Every tx of a block has the same merkle root, and the chain's answer for it does not change
 // within a run, so one run asks once per block.
 func TestDoSynchronizeTxStatuses_ChecksEachBlockRootOncePerRun(t *testing.T) {

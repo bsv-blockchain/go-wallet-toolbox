@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	stdslices "slices"
+	"strings"
 	"time"
 
 	"github.com/go-softwarelab/common/pkg/seq"
@@ -757,24 +759,66 @@ func (p *KnownTx) FindKnownTxIDsReadyForStatusSync(ctx context.Context, txStatus
 		tracing.EndTracing(span, err)
 	}()
 
+	// One branch per status, merged: with a single status each branch reads the
+	// (status, created_at, tx_id) index in page order and stops at the limit. A status IN (...)
+	// filter gives no such order, so every page would read and sort the whole backlog.
+	branchStatuses := readyForStatusSyncStatuses(txStatus)
+	branches := make([]string, 0, len(branchStatuses))
+	args := make([]any, 0, len(branchStatuses)+1)
+	for _, status := range branchStatuses {
+		branches = append(branches, "SELECT * FROM (?) AS due_in_status")
+		args = append(args, p.readyForStatusSyncInStatus(ctx, status, reorgReproveDelay, broadcastBefore, after, limit))
+	}
+	sql := "SELECT * FROM (" + strings.Join(branches, " UNION ALL ") + ") AS due ORDER BY created_at ASC, tx_id ASC"
+	if limit > 0 {
+		sql += " LIMIT ?"
+		args = append(args, limit)
+	}
+
 	var rows []*models.KnownTx
+	err = p.db.WithContext(ctx).Raw(sql, args...).Find(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("failed to find known tx ids ready for status sync: %w", err)
+	}
+
+	return mapKnownTxRowsForStatusSync(rows), nil
+}
+
+// readyForStatusSyncStatuses returns each status to look for once, unsent always among them:
+// a requeued tx that was broadcast before may still get mined.
+func readyForStatusSyncStatuses(txStatus []wdk.ProvenTxReqStatus) []wdk.ProvenTxReqStatus {
+	statuses := make([]wdk.ProvenTxReqStatus, 0, len(txStatus)+1)
+	for _, status := range append(stdslices.Clone(txStatus), wdk.ProvenTxStatusUnsent) {
+		if !stdslices.Contains(statuses, status) {
+			statuses = append(statuses, status)
+		}
+	}
+	return statuses
+}
+
+// readyForStatusSyncInStatus is the query for the first page of due txs with the given status.
+func (p *KnownTx) readyForStatusSyncInStatus(ctx context.Context, status wdk.ProvenTxReqStatus, reorgReproveDelay time.Duration, broadcastBefore *time.Time, after *entity.KnownTxSyncCursor, limit int) *gorm.DB {
 	// Keyset paging in (created_at, tx_id) order: unlike OFFSET it neither skips nor repeats a
 	// row when rows ahead of the cursor leave the set (proven) between pages.
 	query := p.db.WithContext(ctx).
 		Model(&models.KnownTx{}).
 		Select("tx_id, status, attempts, was_broadcast, rebroadcast_attempts, batch, created_at").
+		Where("status = ?", status).
 		Order("created_at ASC").
 		Order("tx_id ASC")
 	if limit > 0 {
 		query = query.Limit(limit)
 	}
 	if after != nil {
-		query = query.Where("(created_at > ? OR (created_at = ? AND tx_id > ?))", after.CreatedAt, after.CreatedAt, after.TxID)
+		// The plain created_at bound lets the index scan start at the cursor.
+		query = query.Where("created_at >= ? AND (created_at > ? OR tx_id > ?)", after.CreatedAt, after.CreatedAt, after.TxID)
 	}
-	query = withReadyForStatusSyncFilter(query, txStatus)
-	if reorgReproveDelay > 0 {
+	if status == wdk.ProvenTxStatusUnsent {
+		query = query.Where("was_broadcast = ?", true)
+	}
+	if status == wdk.ProvenTxStatusReorg && reorgReproveDelay > 0 {
 		// updated_at is set when HandleReorg clears the proof; attempt counters do not touch it.
-		query = query.Where("NOT (status = ? AND updated_at > ?)", wdk.ProvenTxStatusReorg, time.Now().Add(-reorgReproveDelay))
+		query = query.Where("updated_at <= ?", time.Now().Add(-reorgReproveDelay))
 	}
 	if broadcastBefore != nil {
 		// A tx is overdue once it was posted before the cutoff. NULL broadcast_at means this
@@ -783,13 +827,7 @@ func (p *KnownTx) FindKnownTxIDsReadyForStatusSync(ctx context.Context, txStatus
 		// first, so broadcast_at needs no index of its own.
 		query = query.Where("(broadcast_at IS NULL OR broadcast_at < ?)", *broadcastBefore)
 	}
-
-	err = query.Find(&rows).Error
-	if err != nil {
-		return nil, fmt.Errorf("failed to find known tx ids ready for status sync: %w", err)
-	}
-
-	return mapKnownTxRowsForStatusSync(rows), nil
+	return query
 }
 
 func withReadyForStatusSyncFilter(query *gorm.DB, txStatus []wdk.ProvenTxReqStatus) *gorm.DB {

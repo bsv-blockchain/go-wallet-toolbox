@@ -6,13 +6,15 @@ import (
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
 )
 
+// idx_known_txes_status_created_at_tx_id serves check_for_proofs: it filters by status and
+// pages in (created_at, tx_id) order, so without it every page sorts the whole backlog.
 type KnownTx struct {
-	CreatedAt time.Time
+	CreatedAt time.Time `gorm:"index:idx_known_txes_status_created_at_tx_id,priority:2"`
 	UpdatedAt time.Time
 
-	TxID string `gorm:"type:varchar(64);primaryKey"`
+	TxID string `gorm:"type:varchar(64);primaryKey;index:idx_known_txes_status_created_at_tx_id,priority:3"`
 
-	Status              wdk.ProvenTxReqStatus    `gorm:"default:unknown"`
+	Status              wdk.ProvenTxReqStatus    `gorm:"default:unknown;index:idx_known_txes_status_created_at_tx_id,priority:1"`
 	BroadcasterStatus   wdk.StandardizedTxStatus `gorm:"type:varchar(32);default:''"` // latest Arcade SSE status; local only, not synced
 	Attempts            uint64
 	RebroadcastAttempts uint64 `gorm:"column:rebroadcast_attempts;default:0"`

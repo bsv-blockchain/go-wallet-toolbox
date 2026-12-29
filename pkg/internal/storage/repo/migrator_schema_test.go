@@ -1,6 +1,7 @@
 package repo_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -38,4 +39,28 @@ func TestMigrationCreatesUserUTXOBasketNameIndex(t *testing.T) {
 		}
 	}
 	t.Fatal("basket_name column not found")
+}
+
+// check_for_proofs pages through the txs due for a proof check with a status filter and a
+// keyset in (created_at, tx_id) order. Without an index covering all three, each page sorts the
+// whole matching backlog, which grows with exactly the backlog the poll is there to drain.
+
+func TestMigrationCreatesKnownTxStatusSyncIndex(t *testing.T) {
+	// given:
+	db, cleanup := dbfixtures.TestDatabase(t) // Migrate already ran inside
+	defer cleanup()
+
+	// then:
+	require.True(t, db.DB.Migrator().HasIndex(&models.KnownTx{}, "idx_known_txes_status_created_at_tx_id"),
+		"(status, created_at, tx_id) index missing — check_for_proofs sorts the whole backlog on every page")
+
+	// and: its columns are in the order the query needs. The definition is read from the database,
+	// since the Postgres migrator's GetIndexes does not keep the column order.
+	query := "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?"
+	if db.DB.Name() == "postgres" {
+		query = "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?"
+	}
+	var definition string
+	require.NoError(t, db.DB.Raw(query, "idx_known_txes_status_created_at_tx_id").Scan(&definition).Error)
+	require.Contains(t, strings.NewReplacer("`", "", `"`, "", " ", "").Replace(definition), "(status,created_at,tx_id)")
 }

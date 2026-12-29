@@ -85,7 +85,9 @@ func (o proofOutcome) stoppedHere() bool {
 // at the lookup deadline is cut off; the run then finishes normally. firstUnstarted names the
 // first candidate it left for the next run (unstarted or cut off). Attempts are counted only for
 // the candidates before it, since the next run continues from there and checks the rest again.
-func (s *synchronizeTxStatuses) proveTxs(ctx context.Context, txsToSync []*entity.KnownTxForStatusSync, heightForCheck uint, lookups statusLookups) (_ []wdk.TxSynchronizedStatus, failedAttempts []string, firstUnstarted string, _ error) {
+// The exception is giveUpOn, a first candidate the runs before kept cutting off (see
+// syncMaxStalledRuns): its cut-off lookup counts as a failed attempt, so the pass moves on.
+func (s *synchronizeTxStatuses) proveTxs(ctx context.Context, txsToSync []*entity.KnownTxForStatusSync, heightForCheck uint, lookups statusLookups, giveUpOn string) (_ []wdk.TxSynchronizedStatus, failedAttempts []string, firstUnstarted string, _ error) {
 	lookupCtx, cancel := s.lookupContext(ctx)
 	defer cancel()
 
@@ -96,6 +98,11 @@ func (s *synchronizeTxStatuses) proveTxs(ctx context.Context, txsToSync []*entit
 	var firstErr error
 	stopped := false
 	for i, outcome := range outcomes {
+		if outcome.result == proofCutOff && giveUpOn != "" && txsToSync[i].TxID == giveUpOn {
+			s.logger.WarnContext(ctx, "the proof lookup of this tx was cut off in too many runs in a row, counting a failed attempt and moving on",
+				slog.String("txID", giveUpOn), slog.Int("runsInARow", syncMaxStalledRuns))
+			outcome.result = proofMissing
+		}
 		if outcome.stoppedHere() && !stopped {
 			stopped = true
 			firstUnstarted = txsToSync[i].TxID
