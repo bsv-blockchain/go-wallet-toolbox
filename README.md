@@ -180,9 +180,12 @@ one), and the error names the key as the cause.
 A 429 (rate limit) or 503 (Arcade overloaded) on broadcast is backpressure, and it pauses every
 broadcast of the wallet, not only the one that got it: no post goes to Arcade before the pause
 ends. The pause is never shorter than `Retry-After` and doubles while Arcade keeps pushing back
-(1 s, 2 s, 4 s, ... plus jitter, at most 30 s). After a pause posts go out one at a time, until
-Arcade has accepted ten in a row. A broadcast waits for Arcade at most 30 s in total, and only
-3 s when the caller waits on it (a non-delayed `createAction`/`signAction`, `internalizeAction`).
+(1 s, 2 s, 4 s, ... plus jitter, at most 30 s). After a pause posts are spaced to stay just below
+the limit. There is nothing to configure: the wallet learns the limit by raising the rate with
+every accepted post and lowering it a little on every 429, and it stops spacing posts once the
+limit is gone. A broadcast waits for Arcade at most 30 s in total, and only 3 s when the caller
+waits on it (a non-delayed `createAction`/`signAction`, `internalizeAction`); such a broadcast
+goes ahead of the background ones.
 
 A 429 never counts against the circuit breaker and never fails over. When the wait runs out, a
 delayed transaction goes back to the broadcast queue, without a status event or a counted attempt;

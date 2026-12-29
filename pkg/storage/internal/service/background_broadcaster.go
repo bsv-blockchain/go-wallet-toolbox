@@ -39,13 +39,6 @@ const (
 	// broadcast channel. Add() drops to the cron fallback once it is full.
 	BackgroundBroadcasterChannelSize = 1000
 
-	// defaultMaxParentWait bounds how long a child waits for an unconfirmed parent
-	// that this pool has itself been asked to broadcast. Such a parent is going to
-	// be posted here, so the wait is generous; it only guards against a backlog
-	// that keeps the parent from being posted. In steady state the parent posts
-	// within milliseconds and the child is released immediately.
-	defaultMaxParentWait = 30 * time.Second
-
 	// defaultUnknownParentWait bounds how long a child waits for an unconfirmed
 	// parent this pool has never been asked to broadcast but which the database
 	// still shows as waiting to be sent. That is either the race this gating
@@ -74,9 +67,6 @@ const (
 type Sizing struct {
 	Workers     int
 	ChannelSize int
-	// MaxParentWait bounds how long a child is held waiting for an unconfirmed
-	// parent that this pool is going to post. Zero selects the default.
-	MaxParentWait time.Duration
 	// UnknownParentWait bounds how long a child is held waiting for an unconfirmed
 	// parent that this pool has not been asked to post but that is still waiting
 	// to be sent. Zero selects the default.
@@ -101,13 +91,6 @@ func (s Sizing) channelSize() int {
 		return BackgroundBroadcasterChannelSize
 	}
 	return s.ChannelSize
-}
-
-func (s Sizing) maxParentWait() time.Duration {
-	if s.MaxParentWait <= 0 {
-		return defaultMaxParentWait
-	}
-	return s.MaxParentWait
 }
 
 func (s Sizing) unknownParentWait() time.Duration {
@@ -167,12 +150,15 @@ type BackgroundBroadcaster struct {
 	// concurrent items drained by many workers, we gate here: a child is held
 	// until every unconfirmed parent it spends has been posted.
 	depMu sync.Mutex
-	// enqueued holds txids this pool has been asked to broadcast, posted those
-	// whose Arcade POST returned successfully. Together they answer "will this
-	// parent be posted here, and has it been?" — the two questions gating a child.
+	// enqueued holds txids this pool has been asked to broadcast and did not leave to
+	// the send_waiting cron, posted those whose Arcade POST returned successfully.
+	// Together they answer "will this parent be posted here, and has it been?" — the
+	// two questions gating a child.
 	enqueued txidSet
 	posted   txidSet
 	waiting  map[string][]broadcastItem // children parked under an unposted parent txid
+	// parked is the number of items in waiting, as of the last sweep.
+	parked int
 
 	// requeueQueue holds items whose parent has been posted until the dispatcher
 	// can put them back on broadcastChannel.
@@ -209,6 +195,11 @@ func (s *txidSet) add(txID string, now time.Time) {
 func (s *txidSet) has(txID string) bool {
 	_, ok := s.at[txID]
 	return ok
+}
+
+// remove forgets a txid; prune skips its leftover order entry.
+func (s *txidSet) remove(txID string) {
+	delete(s.at, txID)
 }
 
 // prune drops every txid added at or before cutoff.
@@ -291,16 +282,29 @@ func (bb *BackgroundBroadcaster) Stop(ctx context.Context) {
 
 func (bb *BackgroundBroadcaster) Add(ctx context.Context, beef *transaction.Beef, txIDs []string) (added bool) {
 	bb.logger.InfoContext(ctx, "Adding new beef to delayed broadcast", "txIDs", txIDs)
-	item := broadcastItem{beef: beef, txIDs: txutils.ParentsFirst(beef, txIDs), spanCtx: trace.SpanContextFromContext(ctx)}
-	select {
-	case bb.broadcastChannel <- item:
-		// Only an accepted item is remembered: what overflows to the cron fallback is
-		// not going to be posted here, and children must not wait for it.
-		bb.markEnqueued(item.txIDs)
-		return true
-	default:
+	if bb.parkedFull() {
 		return false
 	}
+	item := broadcastItem{beef: beef, txIDs: txutils.ParentsFirst(beef, txIDs), spanCtx: trace.SpanContextFromContext(ctx)}
+	// Remembered before it is queued: a worker may be done with it before Add returns.
+	bb.markEnqueued(item.txIDs)
+	select {
+	case bb.broadcastChannel <- item:
+		return true
+	default:
+		// What overflows to the cron fallback is not going to be posted here, and
+		// children must not wait for it.
+		bb.forget(item.txIDs)
+		return false
+	}
+}
+
+// parkedFull reports whether as many children wait for their parents as the queue holds.
+// Parked items have left the queue, so without this a long backlog would not be bounded.
+func (bb *BackgroundBroadcaster) parkedFull() bool {
+	bb.depMu.Lock()
+	defer bb.depMu.Unlock()
+	return bb.parked >= bb.sizing.channelSize()
 }
 
 // HasSubscriber reports whether broadcast status events are delivered to anyone,
@@ -339,6 +343,14 @@ func (bb *BackgroundBroadcaster) markEnqueued(txIDs []string) {
 	}
 }
 
+func (bb *BackgroundBroadcaster) forget(txIDs []string) {
+	bb.depMu.Lock()
+	defer bb.depMu.Unlock()
+	for _, txID := range txIDs {
+		bb.enqueued.remove(txID)
+	}
+}
+
 func (bb *BackgroundBroadcaster) worker() {
 	defer bb.wg.Done()
 
@@ -365,17 +377,17 @@ func (bb *BackgroundBroadcaster) process(item broadcastItem) {
 
 	// The per-tx outcome is logged by the broadcast handler, under this context.
 	ctx := trace.ContextWithSpanContext(bb.ctx, item.spanCtx)
-	rateLimited, err := bb.broadcast(ctx, &item)
+	rateLimited, failed, err := bb.broadcast(ctx, &item)
 	if err != nil {
 		bb.logger.ErrorContext(ctx, "Failed to broadcast transaction", "error", err, "txIDs", item.txIDs)
-		// The failed transactions stay waiting in the database and the send_waiting
-		// cron retries them; their children follow them there.
-		bb.deferChildrenOf(item.txIDs)
-		return
+		failed = item.txIDs
 	}
 	bb.markPostedAndRelease(slices.DeleteFunc(slices.Clone(item.txIDs), func(txID string) bool {
-		return slices.Contains(rateLimited, txID)
+		return slices.Contains(rateLimited, txID) || slices.Contains(failed, txID)
 	}))
+	// The failed transactions stay waiting in the database and the send_waiting
+	// cron retries them; their children follow them there.
+	bb.deferChildrenOf(failed)
 	if len(rateLimited) > 0 {
 		// Not posted, and no outcome yet: they go back to the queue, and their children
 		// stay parked. The broadcast itself waits for the rate limit, so this does not spin.
@@ -514,10 +526,24 @@ func (bb *BackgroundBroadcaster) deferChildrenOf(parentIDs []string) {
 			deferred[parentID] = children
 			delete(bb.waiting, parentID)
 		}
+		bb.enqueued.remove(parentID)
 	}
+	bb.forgetLocked(deferred)
 	bb.depMu.Unlock()
 
 	bb.logDeferred(deferred, "parent broadcast failed")
+}
+
+// forgetLocked records that the deferred children will not be posted here, so that their own
+// children do not wait for them. Caller must hold depMu.
+func (bb *BackgroundBroadcaster) forgetLocked(deferred map[string][]broadcastItem) {
+	for _, children := range deferred {
+		for _, child := range children {
+			for _, txID := range child.txIDs {
+				bb.enqueued.remove(txID)
+			}
+		}
+	}
 }
 
 // logDeferred reports children handed to the send_waiting cron. Nothing else has
@@ -650,6 +676,7 @@ func (bb *BackgroundBroadcaster) sweep(now time.Time) {
 			delete(expired, parentID)
 		}
 	}
+	bb.forgetLocked(expired)
 	bb.depMu.Unlock()
 
 	bb.requeue(released)
@@ -657,19 +684,30 @@ func (bb *BackgroundBroadcaster) sweep(now time.Time) {
 }
 
 // takeExpiredLocked removes and returns, by parent, the parked items whose
-// parent wait has run out. Caller must hold depMu.
+// parent wait has run out. Children of a parent that this pool still holds do not
+// expire: that parent is either posted or handed to the cron, and both settle its
+// children. However long it queues, behind a rate limit for instance, the cron would
+// not send them any sooner. An unknown parent still waiting to be sent has most likely
+// overflowed to the send_waiting cron, and its children follow it there after the short
+// UnknownParentWait grace. The grace covers a parent enqueued moments after its child,
+// which is the race this gating exists for. Caller must hold depMu.
 func (bb *BackgroundBroadcaster) takeExpiredLocked(now time.Time) map[string][]broadcastItem {
 	expired := make(map[string][]broadcastItem)
+	bb.parked = 0
 	for parent, children := range bb.waiting {
-		wait := bb.parentWaitLocked(parent)
+		if bb.enqueued.has(parent) {
+			bb.parked += len(children)
+			continue
+		}
 		kept := children[:0]
 		for _, item := range children {
-			if now.Sub(item.parkedAt) > wait {
+			if now.Sub(item.parkedAt) > bb.sizing.unknownParentWait() {
 				expired[parent] = append(expired[parent], item)
 				continue
 			}
 			kept = append(kept, item)
 		}
+		bb.parked += len(kept)
 		if len(kept) == 0 {
 			delete(bb.waiting, parent)
 		} else {
@@ -679,24 +717,10 @@ func (bb *BackgroundBroadcaster) takeExpiredLocked(now time.Time) map[string][]b
 	return expired
 }
 
-// parentWaitLocked is how long a child may be held for this parent: the full
-// MaxParentWait once the parent is known to this pool, because it was enqueued
-// here and so will be posted here, and only the short UnknownParentWait grace
-// otherwise. An unknown parent still waiting to be sent has most likely
-// overflowed to the send_waiting cron, and its children follow it there rather
-// than wait for a POST that will never happen here. The grace still covers a
-// parent enqueued moments after its child, which is the race this gating exists
-// for. Caller must hold depMu.
-func (bb *BackgroundBroadcaster) parentWaitLocked(parentID string) time.Duration {
-	if bb.enqueued.has(parentID) {
-		return bb.sizing.maxParentWait()
-	}
-	return bb.sizing.unknownParentWait()
-}
-
-// broadcast posts the item and publishes the outcome of each of its transactions. The ones
-// kept back by the broadcaster's rate limit have no outcome; they are returned instead.
-func (bb *BackgroundBroadcaster) broadcast(ctx context.Context, item *broadcastItem) (rateLimited []string, err error) {
+// broadcast posts the item and publishes the outcome of each of its transactions, except for
+// the ones kept back by the broadcaster's rate limit, which have none yet. It returns those,
+// and the ones that did not go out because no broadcaster could be reached.
+func (bb *BackgroundBroadcaster) broadcast(ctx context.Context, item *broadcastItem) (rateLimited, failed []string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("recovered from panic during broadcast: %v", r)
@@ -705,13 +729,16 @@ func (bb *BackgroundBroadcaster) broadcast(ctx context.Context, item *broadcastI
 
 	results, err := bb.broadcastHandler.BackgroundBroadcast(ctx, item.beef, item.txIDs)
 	if err != nil {
-		return nil, fmt.Errorf("failed to broadcast beef: %w", err)
+		return nil, nil, fmt.Errorf("failed to broadcast beef: %w", err)
 	}
 
 	for _, res := range results {
 		if res.RateLimited() {
 			rateLimited = append(rateLimited, res.TxID.String())
 			continue
+		}
+		if res.Status == wdk.ReviewActionResultStatusServiceError {
+			failed = append(failed, res.TxID.String())
 		}
 		if bb.txBroadcastedEvents == nil {
 			continue
@@ -735,5 +762,5 @@ func (bb *BackgroundBroadcaster) broadcast(ctx context.Context, item *broadcastI
 		bb.txBroadcastedEvents.Publish(msg)
 	}
 
-	return rateLimited, nil
+	return rateLimited, failed, nil
 }

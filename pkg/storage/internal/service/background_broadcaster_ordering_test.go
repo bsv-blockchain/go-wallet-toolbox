@@ -14,6 +14,7 @@ import (
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/storage/internal/service"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
+	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk/primitives"
 )
 
 // orderRecordingBroadcaster records the order in which txIDs are posted, with an
@@ -27,6 +28,9 @@ type orderRecordingBroadcaster struct {
 	statuses map[string]wdk.ProvenTxReqStatus
 	// failing makes the post of these txids fail.
 	failing map[string]bool
+	// unreachable makes the post of these txids end in a service error, which is a result
+	// and not an error: what a transaction gets when no broadcaster can be reached.
+	unreachable map[string]bool
 }
 
 func (o *orderRecordingBroadcaster) BackgroundBroadcast(ctx context.Context, _ *transaction.Beef, txIDs []string) ([]wdk.ReviewActionResult, error) {
@@ -44,8 +48,15 @@ func (o *orderRecordingBroadcaster) BackgroundBroadcast(ctx context.Context, _ *
 			return nil, errors.New("post failed")
 		}
 	}
-	o.order = append(o.order, txIDs...)
-	return nil, nil
+	var results []wdk.ReviewActionResult
+	for _, txID := range txIDs {
+		if o.unreachable[txID] {
+			results = append(results, wdk.ReviewActionResult{TxID: primitives.TXIDHexString(txID), Status: wdk.ReviewActionResultStatusServiceError})
+			continue
+		}
+		o.order = append(o.order, txID)
+	}
+	return results, nil
 }
 
 func (o *orderRecordingBroadcaster) KnownTxStatuses(_ context.Context, txIDs []string) (map[string]wdk.ProvenTxReqStatus, error) {
@@ -146,10 +157,10 @@ func TestBackgroundBroadcaster_PostsParentAndChildOfSameBatchWithoutWaiting(t *t
 
 	rec := &orderRecordingBroadcaster{}
 	logger, _ := loggerForTestBroadcaster()
-	// A long parent wait would dominate the test if the batch parked, so reaching
-	// the assertion at all proves the batch was posted without waiting.
+	// A parked batch would wait for itself forever, so reaching the assertion at all
+	// proves the batch was posted without waiting.
 	bb := service.NewBackgroundBroadcaster(t.Context(), logger, rec, nil,
-		service.Sizing{Workers: 1, MaxParentWait: time.Minute})
+		service.Sizing{Workers: 1})
 	bb.Start()
 	defer bb.Stop(context.Background())
 
@@ -170,34 +181,20 @@ func TestBackgroundBroadcaster_PostsParentAndChildOfSameBatchWithoutWaiting(t *t
 		"a same-batch parent must be posted first, not waited for")
 }
 
-// The parent wait must measure time spent waiting for a parent, not time spent
-// queued: a child that sat in the channel behind other work for longer than
-// MaxParentWait must still be posted after its parent.
-func TestBackgroundBroadcaster_ParentWaitDoesNotExpireWhileQueued(t *testing.T) {
+// A parent held here, however long it queues behind a rate limit, will be posted here. Its
+// child waits for it instead of being left to the much slower send_waiting cron.
+func TestBackgroundBroadcaster_ChildWaitsForAsLongAsItsParentIsQueued(t *testing.T) {
 	t.Parallel()
 
-	const (
-		postDuration  = 100 * time.Millisecond
-		maxParentWait = 30 * time.Millisecond
-	)
-
-	rec := &orderRecordingBroadcaster{delay: postDuration}
-	logger, _ := loggerForTestBroadcaster()
-	// The sweeper is parked out of the way: this test is about the wait not being
-	// consumed while queued, not about what happens once it runs out.
+	rec := &orderRecordingBroadcaster{delay: 300 * time.Millisecond}
+	logger, logs := loggerForTestBroadcaster()
 	bb := service.NewBackgroundBroadcaster(t.Context(), logger, rec, nil, service.Sizing{
-		Workers:       1,
-		MaxParentWait: maxParentWait,
-		SweepInterval: time.Minute,
+		Workers:           2,
+		UnknownParentWait: time.Millisecond,
+		SweepInterval:     5 * time.Millisecond,
 	})
 	bb.Start()
 	defer bb.Stop(context.Background())
-
-	// An unrelated transaction occupies the single worker while parent and child
-	// queue up behind it.
-	filler := testvectors.GivenTX().WithInput(100).WithP2PKHOutput(99)
-	fillerBeef, err := transaction.NewBeefFromTransaction(filler.TX())
-	require.NoError(t, err)
 
 	parent := testvectors.GivenTX().WithInput(200).WithP2PKHOutput(199)
 	child := testvectors.GivenTX().WithInputFromUTXO(parent.TX(), 0).WithP2PKHOutput(150)
@@ -206,18 +203,94 @@ func TestBackgroundBroadcaster_ParentWaitDoesNotExpireWhileQueued(t *testing.T) 
 	parentBeef, err := transaction.NewBeefFromTransaction(parent.TX())
 	require.NoError(t, err)
 
-	require.True(t, bb.Add(t.Context(), fillerBeef, []string{filler.ID().String()}))
-	require.True(t, bb.Add(t.Context(), childBeef, []string{child.ID().String()}))
+	// One worker posts the parent slowly, the other parks the child and sweeps it many times.
 	require.True(t, bb.Add(t.Context(), parentBeef, []string{parent.ID().String()}))
+	require.True(t, bb.Add(t.Context(), childBeef, []string{child.ID().String()}))
 
-	// Queue for longer than MaxParentWait before the worker gets to the child.
-	time.Sleep(2 * maxParentWait)
+	rec.waitFor(t, 2)
+	require.Equal(t, []string{parent.ID().String(), child.ID().String()}, rec.snapshot())
+	require.NotContains(t, logs.String(), "deferring child to send_waiting")
+}
 
-	rec.waitFor(t, 3)
-	require.Equal(t,
-		[]string{filler.ID().String(), parent.ID().String(), child.ID().String()},
-		rec.snapshot(),
-		"a queued child must still wait for its parent")
+// When a parent is left to the cron, so is the whole chain queued behind it: nobody waits for
+// a transaction that will not be posted here.
+func TestBackgroundBroadcaster_DefersTheWholeChainOfParentWhosePostFailed(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]func(rec *orderRecordingBroadcaster, txID string){
+		"post returned an error": func(rec *orderRecordingBroadcaster, txID string) {
+			rec.failing = map[string]bool{txID: true}
+		},
+		"no broadcaster could be reached": func(rec *orderRecordingBroadcaster, txID string) {
+			rec.unreachable = map[string]bool{txID: true}
+		},
+	}
+	for name, fail := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			parent := testvectors.GivenTX().WithInput(100).WithP2PKHOutput(99)
+			child := testvectors.GivenTX().WithInputFromUTXO(parent.TX(), 0).WithP2PKHOutput(50)
+			grandchild := testvectors.GivenTX().WithInputFromUTXO(child.TX(), 0).WithP2PKHOutput(20)
+
+			rec := &orderRecordingBroadcaster{delay: 50 * time.Millisecond}
+			fail(rec, parent.ID().String())
+			logger, logs := loggerForTestBroadcaster()
+			bb := service.NewBackgroundBroadcaster(t.Context(), logger, rec, nil, service.Sizing{
+				Workers:           2,
+				UnknownParentWait: time.Millisecond,
+				SweepInterval:     5 * time.Millisecond,
+			})
+			bb.Start()
+			defer bb.Stop(context.Background())
+
+			for _, tx := range []testvectors.TransactionSpec{parent, child, grandchild} {
+				beef, err := transaction.NewBeefFromTransaction(tx.TX())
+				require.NoError(t, err)
+				require.True(t, bb.Add(t.Context(), beef, []string{tx.ID().String()}))
+			}
+
+			waitForLog(t, logs, "parent broadcast failed")
+			waitForLog(t, logs, "parent wait ran out")
+			require.Empty(t, rec.snapshot(), "nothing may be posted ahead of its parent")
+		})
+	}
+}
+
+// Children waiting for their parents have left the queue, but still count against its size:
+// past it, new transactions overflow to the send_waiting cron.
+func TestBackgroundBroadcaster_BoundsParkedChildren(t *testing.T) {
+	t.Parallel()
+
+	rec := &orderRecordingBroadcaster{delay: time.Minute}
+	logger, _ := loggerForTestBroadcaster()
+	bb := service.NewBackgroundBroadcaster(t.Context(), logger, rec, nil, service.Sizing{
+		Workers:       2,
+		ChannelSize:   1,
+		SweepInterval: 5 * time.Millisecond,
+	})
+	bb.Start()
+	defer bb.Stop(context.Background())
+
+	parent := testvectors.GivenTX().WithInput(200).WithP2PKHOutput(199)
+	child := testvectors.GivenTX().WithInputFromUTXO(parent.TX(), 0).WithP2PKHOutput(150)
+	parentBeef, err := transaction.NewBeefFromTransaction(parent.TX())
+	require.NoError(t, err)
+	childBeef, err := transaction.NewBeefFromTransaction(child.TX())
+	require.NoError(t, err)
+	add := func(beef *transaction.Beef, txID string) func() bool {
+		return func() bool { return bb.Add(t.Context(), beef, []string{txID}) }
+	}
+
+	// The parent keeps one worker busy, the child is parked by the other one.
+	require.Eventually(t, add(parentBeef, parent.ID().String()), time.Second, time.Millisecond)
+	require.Eventually(t, add(childBeef, child.ID().String()), time.Second, time.Millisecond)
+
+	other := testvectors.GivenTX().WithInput(100).WithP2PKHOutput(99)
+	otherBeef, err := transaction.NewBeefFromTransaction(other.TX())
+	require.NoError(t, err)
+	time.Sleep(200 * time.Millisecond)
+	require.False(t, bb.Add(t.Context(), otherBeef, []string{other.ID().String()}))
 }
 
 // A child whose unconfirmed parent was never handed to this pool but already
@@ -237,7 +310,6 @@ func TestBackgroundBroadcaster_DoesNotWaitForParentAlreadyOut(t *testing.T) {
 	// child was not held at all.
 	bb := service.NewBackgroundBroadcaster(t.Context(), logger, rec, nil, service.Sizing{
 		Workers:           1,
-		MaxParentWait:     time.Minute,
 		UnknownParentWait: time.Minute,
 	})
 	bb.Start()
@@ -263,7 +335,6 @@ func TestBackgroundBroadcaster_DefersChildOfParentLeftToCron(t *testing.T) {
 	logger, logs := loggerForTestBroadcaster()
 	bb := service.NewBackgroundBroadcaster(t.Context(), logger, rec, nil, service.Sizing{
 		Workers:           1,
-		MaxParentWait:     time.Minute,
 		UnknownParentWait: 20 * time.Millisecond,
 		SweepInterval:     10 * time.Millisecond,
 	})
@@ -290,7 +361,6 @@ func TestBackgroundBroadcaster_ReleasesChildWhenParentGoesOutWhileHeld(t *testin
 	logger, _ := loggerForTestBroadcaster()
 	bb := service.NewBackgroundBroadcaster(t.Context(), logger, rec, nil, service.Sizing{
 		Workers:           1,
-		MaxParentWait:     time.Minute,
 		UnknownParentWait: 50 * time.Millisecond,
 		SweepInterval:     10 * time.Millisecond,
 	})
@@ -324,7 +394,6 @@ func TestBackgroundBroadcaster_DefersChildrenOfParentWhosePostFailed(t *testing.
 	logger, logs := loggerForTestBroadcaster()
 	bb := service.NewBackgroundBroadcaster(t.Context(), logger, rec, nil, service.Sizing{
 		Workers:           1,
-		MaxParentWait:     time.Minute,
 		UnknownParentWait: time.Minute,
 	})
 	bb.Start()
@@ -355,7 +424,6 @@ func TestBackgroundBroadcaster_PostsChildOfForgottenParent(t *testing.T) {
 	logger, _ := loggerForTestBroadcaster()
 	bb := service.NewBackgroundBroadcaster(t.Context(), logger, rec, nil, service.Sizing{
 		Workers:           1,
-		MaxParentWait:     time.Minute,
 		UnknownParentWait: time.Minute,
 		PostedRetention:   time.Millisecond,
 		SweepInterval:     10 * time.Millisecond,

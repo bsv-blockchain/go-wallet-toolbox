@@ -118,7 +118,7 @@ func newBroadcastRouter(
 			},
 		},
 		maxBackpressureWait: defaultMaxBackpressureWait,
-		gate:                newBroadcastGate(defaultMaxBackpressureWait),
+		gate:                newBroadcastGate(),
 	}
 
 	if arcService != nil {
@@ -241,11 +241,12 @@ func (r *broadcastRouter) tryPrimary(ctx context.Context, tx *broadcastTx, txID 
 func (r *broadcastRouter) postPrimary(ctx context.Context, tx *broadcastTx, txID string) (*wdk.PostedTxID, error) {
 	giveUpAt := r.giveUpAt(ctx)
 	for {
-		turn, err := r.gate.enter(ctx, giveUpAt)
+		pass, err := r.gate.enter(ctx, giveUpAt)
 		if err != nil {
 			return nil, err
 		}
-		posted, err := r.postThroughGate(ctx, turn, tx, txID)
+		posted, err := r.post(ctx, r.primary, tx, txID)
+		r.gate.leave(pass, err)
 
 		var backpressure *arcade.BackpressureError
 		if !errors.As(err, &backpressure) {
@@ -256,19 +257,9 @@ func (r *broadcastRouter) postPrimary(ctx context.Context, tx *broadcastTx, txID
 			slog.String("txID", txID),
 			slog.Int("statusCode", backpressure.StatusCode),
 			slog.Duration("retryAfter", backpressure.RetryAfter),
-			slog.Bool("recovering", turn),
+			slog.Bool("paced", pass.paced),
 		)
 	}
-}
-
-// postThroughGate posts to the primary after gate.enter and reports the outcome to the gate,
-// also when the post panics: a turn that is never given back would hold every broadcast forever.
-func (r *broadcastRouter) postThroughGate(ctx context.Context, turn bool, tx *broadcastTx, txID string) (*wdk.PostedTxID, error) {
-	outcome := errNoResult // what a panicking post reports
-	defer func() { r.gate.leave(turn, outcome) }()
-	posted, err := r.post(ctx, r.primary, tx, txID)
-	outcome = err
-	return posted, err
 }
 
 // giveUpAt is when a broadcast stops waiting for the primary to accept posts again: after
