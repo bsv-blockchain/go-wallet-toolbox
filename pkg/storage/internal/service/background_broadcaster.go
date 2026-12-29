@@ -287,14 +287,14 @@ func (bb *BackgroundBroadcaster) Add(ctx context.Context, beef *transaction.Beef
 	}
 	item := broadcastItem{beef: beef, txIDs: txutils.ParentsFirst(beef, txIDs), spanCtx: trace.SpanContextFromContext(ctx)}
 	// Remembered before it is queued: a worker may be done with it before Add returns.
-	bb.markEnqueued(item.txIDs)
+	newlyEnqueued := bb.markEnqueued(item.txIDs)
 	select {
 	case bb.broadcastChannel <- item:
 		return true
 	default:
 		// What overflows to the cron fallback is not going to be posted here, and
-		// children must not wait for it.
-		bb.forget(item.txIDs)
+		// children must not wait for it. What an earlier item still holds is.
+		bb.forget(newlyEnqueued)
 		return false
 	}
 }
@@ -334,13 +334,18 @@ func (bb *BackgroundBroadcaster) QueueStats() (depth, capacity int) {
 	return len(bb.broadcastChannel), cap(bb.broadcastChannel)
 }
 
-func (bb *BackgroundBroadcaster) markEnqueued(txIDs []string) {
+// markEnqueued remembers the txids and returns those that were not remembered yet.
+func (bb *BackgroundBroadcaster) markEnqueued(txIDs []string) (newlyEnqueued []string) {
 	now := time.Now()
 	bb.depMu.Lock()
 	defer bb.depMu.Unlock()
 	for _, txID := range txIDs {
+		if !bb.enqueued.has(txID) {
+			newlyEnqueued = append(newlyEnqueued, txID)
+		}
 		bb.enqueued.add(txID, now)
 	}
+	return newlyEnqueued
 }
 
 func (bb *BackgroundBroadcaster) forget(txIDs []string) {

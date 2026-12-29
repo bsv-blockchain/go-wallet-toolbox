@@ -293,6 +293,48 @@ func TestBackgroundBroadcaster_BoundsParkedChildren(t *testing.T) {
 	require.False(t, bb.Add(t.Context(), otherBeef, []string{other.ID().String()}))
 }
 
+// Asking again for a transaction this pool already holds changes nothing when the queue is
+// full: it is still going to be posted here, so its child keeps waiting for it.
+func TestBackgroundBroadcaster_OverflowOfHeldParentKeepsItsChildWaiting(t *testing.T) {
+	t.Parallel()
+
+	rec := &orderRecordingBroadcaster{delay: 500 * time.Millisecond}
+	logger, logs := loggerForTestBroadcaster()
+	bb := service.NewBackgroundBroadcaster(t.Context(), logger, rec, nil, service.Sizing{
+		Workers:           2,
+		ChannelSize:       2,
+		UnknownParentWait: time.Millisecond,
+		SweepInterval:     5 * time.Millisecond,
+	})
+	bb.Start()
+	defer bb.Stop(context.Background())
+
+	parent := testvectors.GivenTX().WithInput(200).WithP2PKHOutput(199)
+	child := testvectors.GivenTX().WithInputFromUTXO(parent.TX(), 0).WithP2PKHOutput(150)
+	add := func(tx testvectors.TransactionSpec) bool {
+		beef, err := transaction.NewBeefFromTransaction(tx.TX())
+		require.NoError(t, err)
+		return bb.Add(t.Context(), beef, []string{tx.ID().String()})
+	}
+
+	// One worker posts the parent, the other parks the child and posts the first of the
+	// unrelated transactions, and the rest of those fill the queue.
+	for _, tx := range []testvectors.TransactionSpec{
+		parent,
+		child,
+		testvectors.GivenTX().WithInput(100).WithP2PKHOutput(99),
+		testvectors.GivenTX().WithInput(90).WithP2PKHOutput(89),
+		testvectors.GivenTX().WithInput(80).WithP2PKHOutput(79),
+	} {
+		require.Eventually(t, func() bool { return add(tx) }, time.Second, time.Millisecond)
+	}
+	require.False(t, add(parent), "the queue must be full")
+
+	rec.waitFor(t, 5)
+	require.Contains(t, rec.snapshot(), child.ID().String())
+	require.NotContains(t, logs.String(), "deferring child to send_waiting")
+}
+
 // A child whose unconfirmed parent was never handed to this pool but already
 // went out by another path — the non-delayed path, the cron fallback, an
 // internalize, or another wallet — must be posted without waiting for it.
