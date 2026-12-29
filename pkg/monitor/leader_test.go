@@ -158,3 +158,43 @@ func TestTwoDaemons_JobRunsOncePerIntervalAcrossInstances(t *testing.T) {
 	require.GreaterOrEqual(t, callsA, int64(2), "the owner should run the job every interval")
 	require.Zero(t, callsB, "the other daemon must not run the job while the owner holds it")
 }
+
+// stuckStorage has a send_waiting run that ignores its context and lasts until release is
+// closed.
+type stuckStorage struct {
+	*testabilities.MockStorage
+
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *stuckStorage) SendWaitingTransactions(context.Context, time.Duration) (*wdk.ProcessActionResult, error) {
+	close(s.started)
+	<-s.release
+	return &wdk.ProcessActionResult{}, nil
+}
+
+// TestStop_KeepsTheLeaseOfATaskThatIsStillRunning: when Stop gives up waiting for a task, no
+// other instance may take the task's lease while it still runs.
+func TestStop_KeepsTheLeaseOfATaskThatIsStillRunning(t *testing.T) {
+	db := newLockTestDB(t)
+	storage := &stuckStorage{MockStorage: &testabilities.MockStorage{}, started: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() { close(storage.release) })
+
+	daemon, err := monitor.NewDaemonWithGORMLocker(t.Context(), logging.NewTestLogger(t), storage, db)
+	require.NoError(t, err)
+	require.NoError(t, monitor.SetStopTimeoutForTest(daemon, 100*time.Millisecond))
+	require.NoError(t, daemon.Start(t.Context(), map[defs.MonitorTask]defs.TaskConfig{
+		defs.SendWaitingMonitorTask: {Enabled: true, IntervalSeconds: 60, StartImmediately: true},
+	}))
+	select {
+	case <-storage.started:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the task should start immediately")
+	}
+
+	require.Error(t, daemon.Stop(t.Context()), "Stop should report that the task did not finish")
+
+	_, err = newLocker(t, db, "other").Lock(t.Context(), "monitor_send_waiting")
+	require.Error(t, err, "another instance must not take the lease of a running task")
+}

@@ -241,8 +241,9 @@ func (d *Daemon) Stop(ctx context.Context) error {
 	d.handlers.Wait()
 
 	// Hand this instance's jobs over to the other instances now, rather than when the
-	// leases kept until the next tick run out.
-	if d.leaseLocker != nil {
+	// leases kept until the next tick run out. When the scheduler gave up waiting, a task may
+	// still be running: its lease is kept so no other instance runs it at the same time.
+	if d.leaseLocker != nil && err == nil {
 		releaseCtx, cancelRelease := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseTimeout)
 		releaseErr := d.leaseLocker.ReleaseAll(releaseCtx)
 		cancelRelease()
