@@ -402,6 +402,27 @@ func TestBroadcastRouterInteractiveBroadcastDoesNotWaitOutALongPause(t *testing.
 	assert.Equal(t, circuitbreaker.StateClosed, given.breaker.State())
 }
 
+func TestBroadcastRouterPacingAfterOverloadIsNotAFailure(t *testing.T) {
+	// given: Arcade was overloaded (503) once and takes posts again
+	given := newRouterFixture(t, 1)
+	given.primary.responses = []func() (*wdk.PostedTxID, error){backpressureResponse(0), successResponse()}
+	failover := &fakeTarget{name: testFailoverName}
+	given.withFailovers(failover)
+	given.broadcast()
+
+	// when: a broadcast cannot get a slot within its limit, because posts are still spaced
+	ctx := wdk.WithBroadcastWaitLimit(t.Context(), 100*time.Millisecond)
+	results := given.router.broadcast(ctx, testBroadcastTx(), testBroadcastTxID)
+
+	// then: it is left for a retry
+	require.Len(t, results, 1)
+	require.ErrorIs(t, results[0].Error, wdk.ErrBroadcastRateLimited)
+
+	// and: no failover, circuit closed
+	assert.Zero(t, failover.calls)
+	assert.Equal(t, circuitbreaker.StateClosed, given.breaker.State())
+}
+
 func TestBroadcastRouterPauseHoldsBackTheNextBroadcast(t *testing.T) {
 	// given: the first broadcast is rate limited for 5s and gives up within its 3s limit
 	given := newRouterFixture(t, 1)

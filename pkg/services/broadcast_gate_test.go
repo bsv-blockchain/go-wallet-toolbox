@@ -15,7 +15,7 @@ import (
 
 // newTestGate is a gate on the given clock, without jitter, whose sleep must be set by the test.
 func newTestGate(now func() time.Time) *broadcastGate {
-	g := newBroadcastGate(defaultMaxBackpressureWait)
+	g := newBroadcastGate()
 	g.now = now
 	g.jitter = func(d time.Duration) time.Duration { return d }
 	return g
@@ -44,118 +44,116 @@ func rateLimited(retryAfter time.Duration) error {
 }
 
 func TestBroadcastGate(t *testing.T) {
-	t.Run("an open gate lets posts through without taking turns", func(t *testing.T) {
+	t.Run("an open gate lets posts through at once", func(t *testing.T) {
 		given := newGateFixture()
 
-		turn, err := given.gate.enter(t.Context(), given.farFuture())
+		for range 100 {
+			pass, err := given.gate.enter(t.Context(), given.farFuture())
+			require.NoError(t, err)
+			given.gate.leave(pass, nil)
+		}
 
-		require.NoError(t, err)
-		assert.False(t, turn)
 		assert.Empty(t, given.sleeps)
 	})
 
-	t.Run("a pause holds every post back and the first one after it takes a turn", func(t *testing.T) {
+	t.Run("a pause holds every post back", func(t *testing.T) {
 		// given: some worker got a 429 asking for 5s
 		given := newGateFixture()
-		given.gate.leave(false, rateLimited(5*time.Second))
+		given.gate.leave(gatePass{}, rateLimited(5*time.Second))
 
 		// when: another worker wants to post
-		turn, err := given.gate.enter(t.Context(), given.farFuture())
+		_, err := given.gate.enter(t.Context(), given.farFuture())
 
 		// then:
 		require.NoError(t, err)
-		assert.True(t, turn)
 		assert.Equal(t, []time.Duration{5 * time.Second}, given.sleeps)
 	})
 
-	t.Run("after a pause posts go out one at a time", func(t *testing.T) {
-		// given: the first post after a pause is in flight
+	t.Run("after a pause posts are spaced, faster with every accepted one", func(t *testing.T) {
 		given := newGateFixture()
-		given.gate.leave(false, rateLimited(0))
-		turn, err := given.gate.enter(t.Context(), given.farFuture())
-		require.NoError(t, err)
-		require.True(t, turn)
+		given.gate.leave(gatePass{}, rateLimited(0))
 
-		// when: another worker wants to post
-		entered := make(chan bool)
-		go func() {
-			otherTurn, _ := given.gate.enter(context.Background(), given.farFuture())
-			entered <- otherTurn
-		}()
-
-		// then: it is held until that one is answered, and then takes the next turn
-		select {
-		case <-entered:
-			require.Fail(t, "two posts were in flight while recovering")
-		case <-time.After(50 * time.Millisecond):
+		for range 4 {
+			pass, err := given.gate.enter(t.Context(), given.farFuture())
+			require.NoError(t, err)
+			given.gate.leave(pass, nil)
 		}
-		given.gate.leave(true, nil)
-		select {
-		case otherTurn := <-entered:
-			assert.True(t, otherTurn)
-		case <-time.After(time.Second):
-			require.Fail(t, "the post stayed held after its turn came")
+
+		require.Len(t, given.sleeps, 4)
+		for i := 2; i < 4; i++ {
+			assert.Less(t, given.sleeps[i], given.sleeps[i-1])
 		}
 	})
 
-	t.Run("the gate opens fully only after a streak of accepted posts", func(t *testing.T) {
-		// given: a pause, and a streak cut short by another 429
+	t.Run("a post that did not have to wait for its slot does not raise the rate", func(t *testing.T) {
+		// given: a paced gate, and fewer broadcasts than it allows
 		given := newGateFixture()
-		given.gate.leave(false, rateLimited(0))
-		take := func(answer error) {
-			t.Helper()
-			turn, err := given.gate.enter(t.Context(), given.farFuture())
-			require.NoError(t, err)
-			require.True(t, turn)
-			given.gate.leave(turn, answer)
-		}
-		for range recoveryStreak - 1 {
-			take(nil)
-		}
-		take(rateLimited(0))
+		given.gate.leave(gatePass{}, rateLimited(0))
+		before := given.gate.rate
 
-		// when: a whole streak is accepted
-		for range recoveryStreak {
-			take(nil)
+		// when:
+		for range 5 {
+			given.clock = given.clock.Add(time.Minute)
+			pass, err := given.gate.enter(t.Context(), given.farFuture())
+			require.NoError(t, err)
+			given.gate.leave(pass, nil)
 		}
 
 		// then:
-		turn, err := given.gate.enter(t.Context(), given.farFuture())
-		require.NoError(t, err)
-		assert.False(t, turn)
+		assert.InDelta(t, before, given.gate.rate, 0)
 	})
 
-	t.Run("gives up waiting for a turn when the budget runs out", func(t *testing.T) {
+	t.Run("gives up waiting for its place in the line when the budget runs out", func(t *testing.T) {
+		// given: another post is waiting for the next slot
 		given := newGateFixture()
-		given.gate.leave(false, rateLimited(0))
-		_, err := given.gate.enter(t.Context(), given.farFuture())
-		require.NoError(t, err)
+		given.gate.leave(gatePass{}, rateLimited(0))
+		given.gate.front <- struct{}{}
 
-		_, err = given.gate.enter(t.Context(), given.clock.Add(20*time.Millisecond))
+		_, err := given.gate.enter(t.Context(), given.clock.Add(time.Second+20*time.Millisecond))
 
 		require.ErrorIs(t, err, wdk.ErrBroadcastRateLimited)
 	})
 
-	t.Run("a rejected turn doubles the pause, an accepted one resets it", func(t *testing.T) {
+	t.Run("another 429 after the pause doubles the pause, an accepted post resets it", func(t *testing.T) {
 		given := newGateFixture()
+		answer := func(err error) {
+			t.Helper()
+			pass, enterErr := given.gate.enter(t.Context(), given.farFuture())
+			require.NoError(t, enterErr)
+			given.gate.leave(pass, err)
+		}
+		pause := func() time.Duration { return given.gate.notBefore.Sub(given.clock) }
 
-		given.gate.leave(false, rateLimited(0))
-		turn, _ := given.gate.enter(t.Context(), given.farFuture())
-		given.gate.leave(turn, rateLimited(0))
-		turn, _ = given.gate.enter(t.Context(), given.farFuture())
-		given.gate.leave(turn, nil)
-		turn, _ = given.gate.enter(t.Context(), given.farFuture())
-		given.gate.leave(turn, rateLimited(0))
-		_, _ = given.gate.enter(t.Context(), given.farFuture())
+		answer(rateLimited(0))
+		assert.Equal(t, time.Second, pause())
+		answer(rateLimited(0))
+		assert.Equal(t, 2*time.Second, pause())
+		answer(nil)
+		answer(rateLimited(0))
+		assert.Equal(t, time.Second, pause())
+	})
 
-		assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, time.Second}, given.sleeps)
+	t.Run("429s in a row, with nothing accepted in between, lower the rate only once", func(t *testing.T) {
+		// given: a gate that has learned a limit
+		given := newGateFixture()
+		given.gate.rate, given.gate.limit = 10, 10
+
+		// when:
+		for range 4 {
+			pass, err := given.gate.enter(t.Context(), given.farFuture())
+			require.NoError(t, err)
+			given.gate.leave(pass, rateLimited(0))
+		}
+
+		// then:
+		assert.InDelta(t, 10*rateBackoff, given.gate.rate, 1e-9)
 	})
 
 	t.Run("answers to posts sent before the pause do not stack strikes", func(t *testing.T) {
 		// given: three workers posted at once and all got a 429
 		given := newGateFixture()
 		for range 3 {
-			given.gate.leave(false, rateLimited(0))
+			given.gate.leave(gatePass{}, rateLimited(0))
 		}
 
 		// when:
@@ -167,7 +165,7 @@ func TestBroadcastGate(t *testing.T) {
 
 	t.Run("a pause is capped", func(t *testing.T) {
 		given := newGateFixture()
-		given.gate.leave(false, rateLimited(10*time.Minute))
+		given.gate.leave(gatePass{}, rateLimited(10*time.Minute))
 
 		_, _ = given.gate.enter(t.Context(), given.farFuture())
 
@@ -177,7 +175,7 @@ func TestBroadcastGate(t *testing.T) {
 	t.Run("gives up at once when the pause outlasts the caller's budget", func(t *testing.T) {
 		// given: Arcade is overloaded for 10s
 		given := newGateFixture()
-		given.gate.leave(false, &arcade.BackpressureError{RetryAfter: 10 * time.Second, StatusCode: http.StatusServiceUnavailable})
+		given.gate.leave(gatePass{}, &arcade.BackpressureError{RetryAfter: 10 * time.Second, StatusCode: http.StatusServiceUnavailable})
 
 		// when: the caller allows 3s
 		_, err := given.gate.enter(t.Context(), given.clock.Add(3*time.Second))
@@ -190,19 +188,6 @@ func TestBroadcastGate(t *testing.T) {
 		assert.Empty(t, given.sleeps)
 	})
 
-	t.Run("a turn that got no answer is passed on", func(t *testing.T) {
-		given := newGateFixture()
-		given.gate.leave(false, rateLimited(0))
-		turn, _ := given.gate.enter(t.Context(), given.farFuture())
-		require.True(t, turn)
-
-		given.gate.leave(turn, context.Canceled)
-		turn, err := given.gate.enter(t.Context(), given.farFuture())
-
-		require.NoError(t, err)
-		assert.True(t, turn)
-	})
-
 	t.Run("a post that panicked does not hold the others forever", func(t *testing.T) {
 		// given: a pause, and a router whose primary panics on the first post after it
 		given := newRouterFixture(t, 1)
@@ -210,7 +195,7 @@ func TestBroadcastGate(t *testing.T) {
 			func() (*wdk.PostedTxID, error) { panic("boom") },
 			successResponse(),
 		}
-		given.router.gate.leave(false, rateLimited(0))
+		given.router.gate.leave(gatePass{}, rateLimited(0))
 		require.Panics(t, func() { given.broadcast() })
 
 		// when:
