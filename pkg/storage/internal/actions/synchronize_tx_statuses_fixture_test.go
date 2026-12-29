@@ -217,17 +217,26 @@ func (r *syncOutputRepo) RecreateSpentOutputs(_ context.Context, spendingTransac
 type syncKeyValueRepo struct {
 	data   map[string][]byte
 	getErr error
+	// getErrFor and setErrFor fail the access to single keys.
+	getErrFor map[string]error
+	setErrFor map[string]error
 }
 
 func (r *syncKeyValueRepo) Get(_ context.Context, key string) ([]byte, bool, error) {
 	if r.getErr != nil {
 		return nil, false, r.getErr
 	}
+	if err := r.getErrFor[key]; err != nil {
+		return nil, false, err
+	}
 	value, ok := r.data[key]
 	return value, ok, nil
 }
 
 func (r *syncKeyValueRepo) Set(_ context.Context, key string, value []byte) error {
+	if err := r.setErrFor[key]; err != nil {
+		return err
+	}
 	r.data[key] = value
 	return nil
 }

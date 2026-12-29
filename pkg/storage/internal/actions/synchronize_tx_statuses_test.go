@@ -253,6 +253,37 @@ func TestDoSynchronizeTxStatuses_ARunThatMovesOnResetsTheStalledCount(t *testing
 	assert.Equal(t, &entity.KnownTxSyncCursor{}, cursor)
 }
 
+func TestDoSynchronizeTxStatuses_AFailedStallEntryAccessOnlyLosesTheCount(t *testing.T) {
+	tests := map[string]func(kv *syncKeyValueRepo){
+		"the read fails":  func(kv *syncKeyValueRepo) { kv.getErrFor = map[string]error{stalledCandidateKey: errSyncBoom} },
+		"the write fails": func(kv *syncKeyValueRepo) { kv.setErrFor = map[string]error{stalledCandidateKey: errSyncBoom} },
+		"the entry is corrupt": func(kv *syncKeyValueRepo) {
+			kv.data[stalledCandidateKey] = []byte("{")
+			kv.setErrFor = map[string]error{stalledCandidateKey: errSyncBoom}
+		},
+	}
+	for name, breakEntry := range tests {
+		t.Run(name, func(t *testing.T) {
+			// given: a first candidate that is cut off every time
+			f := newSyncFixture(t)
+			f.givenCandidatesOnEveryRun("a")
+			f.givenLookupHangs("a")
+			breakEntry(f.kv)
+
+			// when: as many runs as would otherwise give up on it (each must end without an error)
+			var cursor *entity.KnownTxSyncCursor
+			for range syncMaxStalledRuns {
+				cursor = f.runWithDeadline(t, cursor)
+			}
+
+			// then: every run did its bookkeeping, and the tx is still not given up on
+			assert.Equal(t, make([][]string, syncMaxStalledRuns), f.knownTx.attemptBumps)
+			assert.Equal(t, syncMaxStalledRuns, f.knownTx.reviewCalls)
+			assert.Equal(t, &entity.KnownTxSyncCursor{}, cursor)
+		})
+	}
+}
+
 func TestDoSynchronizeTxStatuses_ChecksEachBlockRootOncePerRun(t *testing.T) {
 	// given: four txs proven in the same orphaned block
 	f := newSyncFixture(t)
