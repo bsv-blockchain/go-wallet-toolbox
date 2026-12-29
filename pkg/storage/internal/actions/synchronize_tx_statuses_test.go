@@ -192,8 +192,6 @@ func TestDoSynchronizeTxStatuses_ACutOffLookupIsNotFoundOnlyByItsOwnAnswer(t *te
 	assert.Equal(t, syncCandidateAt("a", 0).CursorOf(), next)
 }
 
-// Every tx of a block has the same merkle root, and the chain's answer for it does not change
-// within a run, so one run asks once per block.
 // A lookup slower than the run's budget is cut off and not counted, and the next run starts
 // with it again. When that is the run's first candidate every time, the pass would never move:
 // after syncMaxStalledRuns runs in a row it counts as a failed attempt and the pass moves on.
@@ -284,6 +282,8 @@ func TestDoSynchronizeTxStatuses_AFailedStallEntryAccessOnlyLosesTheCount(t *tes
 	}
 }
 
+// Every tx of a block has the same merkle root, and the chain's answer for it does not change
+// within a run, so one run asks once per block.
 func TestDoSynchronizeTxStatuses_ChecksEachBlockRootOncePerRun(t *testing.T) {
 	// given: four txs proven in the same orphaned block
 	f := newSyncFixture(t)
