@@ -25,9 +25,12 @@ const defaultLeaseTTL = 10 * time.Minute
 // LeaseUntil is in the past, any instance may take the lease over.
 //
 // Clock model: leases are compared against the acquiring instance's own
-// wall clock (UTC). The clock-skew tolerance is therefore the TTL slack, so
-// deployed pods must be NTP-sane within minutes of each other. This is a much
-// weaker assumption than a shared clock and is satisfied by any normal fleet.
+// wall clock (UTC). An instance whose clock runs ahead sees a lease end that much
+// early, so deployed pods must be NTP-synced to well within a second or two of each
+// other: a job's lease outlasts its owner's next tick by at most maxLeaseHoldMargin
+// (see leaseHold), and the stream lease outlasts a renewal by defaultLeaderLeaseTTL
+// less defaultLeaderRenewInterval. With a larger skew a job can run more than once per
+// interval and the stream can briefly have two consumers.
 type monitorJobLock struct {
 	JobName    string    `gorm:"primaryKey"`
 	Owner      string    `gorm:"not null"`
