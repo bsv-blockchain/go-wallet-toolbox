@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
 	"sync"
 	"time"
 
@@ -100,9 +101,9 @@ func newBroadcastGate() *broadcastGate {
 }
 
 // enter blocks until a post may go out; the caller must then call leave with the post's
-// outcome. When the post cannot go out by giveUpAt it returns a *arcade.BackpressureError
-// with the status that closed the gate - at once if the pause is known to outlast it. It
-// returns a context-wrapped error when ctx is done while waiting.
+// outcome. When the post cannot go out by giveUpAt it returns the closedError - at once if
+// the pause is known to outlast it. It returns a context-wrapped error when ctx is done
+// while waiting.
 func (g *broadcastGate) enter(ctx context.Context, giveUpAt time.Time) (gatePass, error) {
 	pass, wait := g.tryPass(gatePass{})
 	if wait <= 0 {
@@ -129,7 +130,7 @@ func (g *broadcastGate) enter(ctx context.Context, giveUpAt time.Time) (gatePass
 			return pass, nil
 		}
 		if g.now().Add(wait).After(giveUpAt) {
-			return gatePass{}, g.closedError(wait)
+			return gatePass{}, g.closedError(wait, giveUpAt)
 		}
 		g.sleep(ctx, wait)
 		if err := ctx.Err(); err != nil {
@@ -162,15 +163,23 @@ func (g *broadcastGate) checkPause(giveUpAt time.Time) error {
 	notBefore := g.notBefore
 	g.mu.Unlock()
 	if notBefore.After(giveUpAt) {
-		return g.closedError(notBefore.Sub(g.now()))
+		return g.closedError(notBefore.Sub(g.now()), giveUpAt)
 	}
 	return nil
 }
 
-func (g *broadcastGate) closedError(wait time.Duration) error {
+// closedError reports a post that could not go out by giveUpAt. It carries the status that
+// started the pause only when the pause is what outlasts giveUpAt. Otherwise the primary takes
+// posts and it is the gate that spaces them: a rate limit, never a failure of the primary,
+// even if the spacing began with a 503.
+func (g *broadcastGate) closedError(wait time.Duration, giveUpAt time.Time) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return &arcade.BackpressureError{RetryAfter: wait, StatusCode: g.status}
+	status := http.StatusTooManyRequests
+	if g.notBefore.After(giveUpAt) {
+		status = g.status
+	}
+	return &arcade.BackpressureError{RetryAfter: wait, StatusCode: status}
 }
 
 // lineUp waits for its place in the line, until giveUpAt.
@@ -181,7 +190,7 @@ func (g *broadcastGate) lineUp(ctx context.Context, line chan struct{}, giveUpAt
 	case line <- struct{}{}:
 		return nil
 	case <-timer.C:
-		return g.closedError(backpressureBaseDelay)
+		return g.closedError(backpressureBaseDelay, giveUpAt)
 	case <-ctx.Done():
 		return fmt.Errorf("broadcast canceled while honoring backpressure: %w", ctx.Err())
 	}

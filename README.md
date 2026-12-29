@@ -189,8 +189,9 @@ goes ahead of the background ones.
 
 A 429 never counts against the circuit breaker and never fails over. When the wait runs out, a
 delayed transaction goes back to the broadcast queue, without a status event or a counted attempt;
-one the caller waited on is reported as `sending` and is retried by the monitor. A 503 that
-outlives the wait is a service failure and fails over.
+one the caller waited on is reported as `sending` and is retried by the monitor. A broadcast that
+runs out of time only because posts are spaced is treated the same way. A 503 whose pause outlives
+the wait is a service failure and fails over.
 
 #### Lookup-only services
 
