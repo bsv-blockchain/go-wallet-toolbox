@@ -61,13 +61,14 @@ func (d *Daemon) runBroadcastEvents(ctx context.Context) {
 func (d *Daemon) runAsLeader(ctx context.Context, key string, work func(ctx context.Context)) {
 	timings := d.leaderTimings.withDefaults()
 	for ctx.Err() == nil {
+		claimedAt := time.Now()
 		acquired, err := d.leaseLocker.TryAcquire(ctx, key, timings.ttl)
 		if err != nil && ctx.Err() == nil {
 			d.logger.WarnContext(ctx, "Failed to acquire the leader lease", slog.String("lease", key), slog.Any("error", err))
 		}
 		if acquired {
 			d.logger.InfoContext(ctx, "This instance took the leader lease", slog.String("lease", key))
-			d.lead(ctx, key, timings, work)
+			d.lead(ctx, key, timings, claimedAt, work)
 			continue
 		}
 
@@ -79,10 +80,12 @@ func (d *Daemon) runAsLeader(ctx context.Context, key string, work func(ctx cont
 }
 
 // lead runs work and renews the lease for key until ctx is done, work returns, or the lease
-// is lost. A renewal that fails on an error is retried while the lease may still be valid;
-// one that finds the lease taken by another instance stops work at once. On return work has
-// finished.
-func (d *Daemon) lead(ctx context.Context, key string, timings leaderTimings, work func(ctx context.Context)) {
+// is lost. claimedAt is when the claim of the lease started. A renewal that fails on an error
+// is retried until half a renew interval before the lease runs out; work is stopped then, even
+// if a renewal still hangs, so it does not overlap with the instance that takes the lease next.
+// A renewal that finds the lease taken by another instance stops work at once. On return work
+// has finished.
+func (d *Daemon) lead(ctx context.Context, key string, timings leaderTimings, claimedAt time.Time, work func(ctx context.Context)) {
 	workCtx, stopWork := context.WithCancel(ctx)
 	defer stopWork()
 
@@ -94,7 +97,12 @@ func (d *Daemon) lead(ctx context.Context, key string, timings leaderTimings, wo
 
 	ticker := time.NewTicker(timings.renew)
 	defer ticker.Stop()
-	renewedAt := time.Now()
+
+	// The lease runs from the start of the claim, not from when the database answered it.
+	safeFor := timings.ttl - timings.renew/2
+	stopAt := claimedAt.Add(safeFor)
+	expiry := time.NewTimer(time.Until(stopAt))
+	defer expiry.Stop()
 
 	for {
 		select {
@@ -106,25 +114,33 @@ func (d *Daemon) lead(ctx context.Context, key string, timings leaderTimings, wo
 		case <-done:
 			d.releaseLease(ctx, key)
 			return
+		case <-expiry.C:
+			d.logger.ErrorContext(ctx, "Failed to renew the leader lease before it ran out, stopping", slog.String("lease", key))
+			stopWork()
+			<-done
+			return
 		case <-ticker.C:
 		}
 
-		renewed, err := d.leaseLocker.TryAcquire(ctx, key, timings.ttl)
+		renewingAt := time.Now()
+		renewCtx, cancelRenew := context.WithDeadline(ctx, stopAt)
+		renewed, err := d.leaseLocker.TryAcquire(renewCtx, key, timings.ttl)
+		cancelRenew()
 		switch {
-		case err == nil && renewed:
-			renewedAt = time.Now()
-			continue
-		case err == nil:
-			d.logger.WarnContext(ctx, "The leader lease was taken by another instance, stopping", slog.String("lease", key))
-		case time.Since(renewedAt) < timings.ttl-timings.renew:
-			d.logger.WarnContext(ctx, "Failed to renew the leader lease, will retry", slog.String("lease", key), slog.Any("error", err))
-			continue
+		case err != nil:
+			// The next pass stops when ctx is done or the lease is about to run out.
+			if ctx.Err() == nil {
+				d.logger.WarnContext(ctx, "Failed to renew the leader lease", slog.String("lease", key), slog.Any("error", err))
+			}
+		case renewed:
+			stopAt = renewingAt.Add(safeFor)
+			expiry.Reset(time.Until(stopAt))
 		default:
-			d.logger.ErrorContext(ctx, "Failed to renew the leader lease before it ran out, stopping", slog.String("lease", key), slog.Any("error", err))
+			d.logger.WarnContext(ctx, "The leader lease was taken by another instance, stopping", slog.String("lease", key))
+			stopWork()
+			<-done
+			return
 		}
-		stopWork()
-		<-done
-		return
 	}
 }
 

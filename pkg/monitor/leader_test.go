@@ -2,11 +2,13 @@ package monitor_test
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/logging"
@@ -72,6 +74,48 @@ func TestTwoDaemons_OnlyTheLeaderConsumesTheBroadcastStream(t *testing.T) {
 
 	require.Eventually(t, func() bool { return streamers[follower].open.Load() == 1 }, 2*time.Second, 10*time.Millisecond,
 		"the other daemon should take the stream over once the leader stops")
+}
+
+// TestLeader_StopsTheStreamWhenItCannotRenewTheLease: a leader whose renewals fail or hang
+// closes its stream, because another instance may take the lease once it runs out.
+func TestLeader_StopsTheStreamWhenItCannotRenewTheLease(t *testing.T) {
+	tests := map[string]func(tx *gorm.DB){
+		"renewals fail": func(tx *gorm.DB) { _ = tx.AddError(errors.New("database is down")) },
+		"renewals hang": func(tx *gorm.DB) {
+			<-tx.Statement.Context.Done()
+			_ = tx.AddError(tx.Statement.Context.Err())
+		},
+	}
+	for name, breakUpdate := range tests {
+		t.Run(name, func(t *testing.T) {
+			db := newLockTestDB(t)
+			var broken atomic.Bool
+			require.NoError(t, db.Callback().Update().Before("gorm:begin_transaction").Register("test:break_update", func(tx *gorm.DB) {
+				if broken.Load() {
+					breakUpdate(tx)
+				}
+			}))
+
+			streamer := &connectedStreamer{}
+			daemon, err := monitor.NewDaemonWithGORMLocker(t.Context(), logging.NewTestLogger(t), &testabilities.MockStorage{}, db,
+				monitor.WithBroadcastEventStream(streamer))
+			require.NoError(t, err)
+			monitor.SetLeaderTimingsForTest(daemon, 600*time.Millisecond, 100*time.Millisecond)
+			startCtx, cancelStart := context.WithCancel(t.Context())
+			t.Cleanup(func() {
+				broken.Store(false)
+				cancelStart()
+				_ = daemon.Stop(context.Background())
+			})
+			require.NoError(t, daemon.Start(startCtx, map[defs.MonitorTask]defs.TaskConfig{}))
+			require.Eventually(t, func() bool { return streamer.open.Load() == 1 }, 2*time.Second, 10*time.Millisecond,
+				"the daemon should open the stream")
+
+			broken.Store(true)
+			require.Eventually(t, func() bool { return streamer.open.Load() == 0 }, 3*time.Second, 10*time.Millisecond,
+				"the leader must close the stream once it cannot renew its lease")
+		})
+	}
 }
 
 // TestTwoDaemons_JobRunsOncePerIntervalAcrossInstances: two daemons whose timers fire half an
