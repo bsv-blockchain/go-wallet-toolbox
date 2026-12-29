@@ -420,11 +420,16 @@ func (f *syncFixture) givenCandidatesOnEveryRun(txIDs ...string) {
 	}
 }
 
-// runWithDeadline runs one pass step from the cursor with a short deadline, so a hanging lookup
-// is cut off quickly, and returns where the next run continues.
+// runWithDeadline runs one pass step from the cursor in which a hanging lookup is cut off after
+// about 300 ms, and returns where the next run continues.
+//
+// The run's clock lags, so to the run most of its time is already spent: 90% of the 87 s + 10 s
+// it sees ends 0.3 s from now, while the ctx itself lasts 10 s. With a short ctx deadline
+// instead, the 10% left for the bookkeeping is a few ms, which a loaded machine overruns.
 func (f *syncFixture) runWithDeadline(t *testing.T, after *entity.KnownTxSyncCursor) *entity.KnownTxSyncCursor {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	f.sync.now = func() time.Time { return time.Now().Add(-87 * time.Second) }
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	_, next, err := f.runFrom(ctx, after)
 	require.NoError(t, err)
