@@ -45,8 +45,9 @@ type LeaseLocker struct {
 	owner  string
 	logger *slog.Logger
 
-	mu   sync.RWMutex
-	ttls map[string]time.Duration
+	mu    sync.RWMutex
+	ttls  map[string]time.Duration
+	holds map[string]time.Duration
 }
 
 // NewLeaseLocker creates a LeaseLocker for the given owner and AutoMigrates its
@@ -62,6 +63,7 @@ func NewLeaseLocker(db *gorm.DB, owner string, logger *slog.Logger) (*LeaseLocke
 		owner:  owner,
 		logger: logging.Child(logger, "lease_locker"),
 		ttls:   make(map[string]time.Duration),
+		holds:  make(map[string]time.Duration),
 	}, nil
 }
 
@@ -72,6 +74,25 @@ func (l *LeaseLocker) SetLeaseTTL(jobName string, ttl time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.ttls[jobName] = ttl
+}
+
+// SetLeaseHold sets how long, counted from the start of a run, the lease of a job is kept
+// after the run ends. Daemon.Start sets it to the job's interval: every instance schedules
+// the job on its own timer, so a lease released at the end of the run would let the next
+// instance whose timer fires run it again within the same interval. Kept until the owner's
+// next tick, it lets the owner run the job once per interval and makes every other instance
+// skip it; the owner renews it on that tick. A job without a hold releases its lease when
+// the run ends.
+func (l *LeaseLocker) SetLeaseHold(jobName string, hold time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.holds[jobName] = hold
+}
+
+func (l *LeaseLocker) holdFor(jobName string) time.Duration {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.holds[jobName]
 }
 
 func (l *LeaseLocker) ttlFor(jobName string) time.Duration {
@@ -99,7 +120,50 @@ func (l *LeaseLocker) ttlFor(jobName string) time.Duration {
 // rows).
 func (l *LeaseLocker) Lock(ctx context.Context, key string) (gocron.Lock, error) {
 	now := time.Now().UTC()
-	leaseUntil := now.Add(l.ttlFor(key))
+	claimed, err := l.claim(ctx, key, now, l.ttlFor(key))
+	if err != nil {
+		return nil, err
+	}
+	if !claimed {
+		logging.Trace(ctx, l.logger, "monitor job skipped: lease held by another instance",
+			slog.String("job", key))
+		return nil, fmt.Errorf("lease for %s held by another instance", key)
+	}
+
+	return &leaseHandle{locker: l, key: key, lockedAt: now, hold: l.holdFor(key)}, nil
+}
+
+// TryAcquire takes or renews the lease for key for ttl and reports whether this instance
+// holds it. It is the non-gocron entry point, used for work that runs for as long as an
+// instance holds the lease (see Daemon.runAsLeader).
+func (l *LeaseLocker) TryAcquire(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	return l.claim(ctx, key, time.Now().UTC(), ttl)
+}
+
+// Release expires the lease for key if this instance still holds it, so another instance
+// can take it over at once.
+func (l *LeaseLocker) Release(ctx context.Context, key string) error {
+	return l.expire(ctx, key, time.Now().UTC())
+}
+
+// ReleaseAll expires every lease this instance holds, so the other instances take its jobs
+// over at once instead of when the leases run out. Daemon.Stop calls it.
+func (l *LeaseLocker) ReleaseAll(ctx context.Context) error {
+	now := time.Now().UTC()
+	res := l.db.WithContext(ctx).
+		Model(&monitorJobLock{}).
+		Where("owner = ? AND lease_until > ?", l.owner, now).
+		Updates(map[string]any{"lease_until": now, "updated_at": now})
+	if res.Error != nil {
+		return fmt.Errorf("failed to release the leases of %s: %w", l.owner, res.Error)
+	}
+	return nil
+}
+
+// claim takes the lease for key until now+ttl when no row exists, the lease has expired, or
+// this instance already owns it. It reports whether the lease is now this instance's.
+func (l *LeaseLocker) claim(ctx context.Context, key string, now time.Time, ttl time.Duration) (bool, error) {
+	leaseUntil := now.Add(ttl)
 
 	// Ensure a row exists. DoNothing on conflict keeps this portable across
 	// SQLite / Postgres / MySQL and never clobbers a live lease held by
@@ -107,7 +171,7 @@ func (l *LeaseLocker) Lock(ctx context.Context, key string) (gocron.Lock, error)
 	if err := l.db.WithContext(ctx).
 		Clauses(clause.OnConflict{DoNothing: true}).
 		Create(&monitorJobLock{JobName: key, Owner: l.owner, LeaseUntil: leaseUntil, UpdatedAt: now}).Error; err != nil {
-		return nil, fmt.Errorf("lease ensure-row failed for %s: %w", key, err)
+		return false, fmt.Errorf("lease ensure-row failed for %s: %w", key, err)
 	}
 
 	// Claim: take the lease iff we already own it or it has expired. UpdatedAt
@@ -119,35 +183,40 @@ func (l *LeaseLocker) Lock(ctx context.Context, key string) (gocron.Lock, error)
 		Where("job_name = ? AND (owner = ? OR lease_until < ?)", key, l.owner, now).
 		Updates(map[string]any{"owner": l.owner, "lease_until": leaseUntil, "updated_at": now})
 	if res.Error != nil {
-		return nil, fmt.Errorf("lease claim failed for %s: %w", key, res.Error)
+		return false, fmt.Errorf("lease claim failed for %s: %w", key, res.Error)
 	}
-	if res.RowsAffected == 0 {
-		logging.Trace(ctx, l.logger, "monitor job skipped: lease held by another instance",
-			slog.String("job", key))
-		return nil, fmt.Errorf("lease for %s held by another instance", key)
-	}
+	return res.RowsAffected > 0, nil
+}
 
-	return &leaseHandle{locker: l, key: key}, nil
+// expire sets the lease for key to end at until, but only if this instance still owns it (a
+// slow run whose lease already expired and was reclaimed must not stomp the new owner).
+func (l *LeaseLocker) expire(ctx context.Context, key string, until time.Time) error {
+	res := l.db.WithContext(ctx).
+		Model(&monitorJobLock{}).
+		Where("job_name = ? AND owner = ?", key, l.owner).
+		Updates(map[string]any{"lease_until": until, "updated_at": time.Now().UTC()})
+	if res.Error != nil {
+		return fmt.Errorf("lease release failed for %s: %w", key, res.Error)
+	}
+	return nil
 }
 
 // leaseHandle is the gocron.Lock returned on a successful claim.
 type leaseHandle struct {
-	locker *LeaseLocker
-	key    string
+	locker   *LeaseLocker
+	key      string
+	lockedAt time.Time
+	hold     time.Duration
 }
 
-// Unlock releases the lease early by expiring it, but only if this instance
-// still owns it (a slow run whose lease already expired and was reclaimed must
-// not stomp the new owner). gocron defers Unlock after every run, so this is
-// the normal end-of-run release; the TTL is the crash-safety backstop.
+// Unlock ends the run's claim on the lease, but only if this instance still owns it. gocron
+// defers Unlock after every run, so this is the normal end-of-run path; the TTL is the
+// crash-safety backstop. The lease is kept until lockedAt+hold (the owner's next tick, see
+// SetLeaseHold), or released at once when that is already past or the job has no hold.
 func (h *leaseHandle) Unlock(ctx context.Context) error {
-	now := time.Now().UTC()
-	res := h.locker.db.WithContext(ctx).
-		Model(&monitorJobLock{}).
-		Where("job_name = ? AND owner = ?", h.key, h.locker.owner).
-		Updates(map[string]any{"lease_until": now, "updated_at": now})
-	if res.Error != nil {
-		return fmt.Errorf("lease release failed for %s: %w", h.key, res.Error)
+	until := time.Now().UTC()
+	if heldUntil := h.lockedAt.Add(h.hold); heldUntil.After(until) {
+		until = heldUntil
 	}
-	return nil
+	return h.locker.expire(ctx, h.key, until)
 }

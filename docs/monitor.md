@@ -69,6 +69,17 @@ The same status is stored per tx in `known_txs.broadcaster_status`, next to the 
 
 `infra.Server` does not expose the broadcaster status channel in its configuration; to use it, set up the monitor yourself.
 
+### Several instances on one database
+
+`NewDaemonWithGORMLocker` lets several instances of one wallet share a database: the monitor work that must not be done twice runs on one instance at a time, decided by leases in the `bsv_monitor_job_locks` table (one row per job; an instance holds a job while its row names it and the lease has not run out).
+
+- **Scheduled tasks** (`check_for_proofs`, `send_waiting`, `fail_abandoned`, `un_fail`): every instance schedules each task on its own timer, and the first one to tick takes the lease. After the run the lease is kept until just after that instance's next tick (one interval after the run started, plus a tenth of the interval, at most 5 s), so the other instances skip their ticks and the task runs once per interval across all instances. The owner keeps the task for as long as it runs. If it stops ticking (it crashed), the lease runs out that long after its last run started, or, while a run is still going, `max(2 × interval, 5m)` after it started, and the next instance to tick takes the task.
+- **Broadcaster stream** (`WithBroadcastEventStream`): every instance would receive every event of the wallet's Arcade SSE stream, so only the instance holding the `monitor_stream_broadcast_events` lease consumes it. It renews the lease every 10 s; the lease lasts 30 s. The other instances try to take it every 10 s, so after a crash another instance resumes the stream within about 40 s, from the replay cursor in the key-value store (replayed events are applied again harmlessly). The events the stream causes (every broadcaster status event, and the `broadcasted`, `mined`, … updates it applies) are therefore published only by that instance, and events from scheduled tasks only by the instance that ran the task; a host that wants all of them must collect events from every instance, not from one.
+- **`Stop`** releases the instance's leases, so after a planned shutdown the other instances take the tasks and the stream over on their next tick or try.
+- **Reorg and new-tip events** are handled by every instance that subscribes to them: both updates are idempotent and happen once per block (see [Reorg handling](#reorg-handling)).
+
+A daemon built with `NewDaemon` and no locker runs every task and consumes the stream itself, as a single instance.
+
 ### SynchronizeTransactionStatuses
 - Reconciles locally stored transaction records with the latest on-chain state.
 - Updates statuses (for example, pending → confirmed/failed) and stores proofs when available.
