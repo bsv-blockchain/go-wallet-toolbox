@@ -22,6 +22,10 @@ import (
 
 const safetyMargin = 0.95 // Safety margin to ensure tasks complete before the next scheduled run
 
+// maxLeaseHoldMargin caps how long after the owner's next tick a job's lease is still kept
+// (see leaseHold).
+const maxLeaseHoldMargin = 5 * time.Second
+
 // Daemon is responsible for scheduling and running monitoring tasks at specified intervals.
 // It uses a distributed scheduler to ensure tasks are run reliably across multiple instances.
 type Daemon struct {
@@ -56,6 +60,10 @@ type Daemon struct {
 	// wait until nothing publishes anymore.
 	cancelHandlers context.CancelFunc
 	handlers       sync.WaitGroup
+
+	// leaderTimings tunes the leases of the work that runs on one instance at a time
+	// (see runAsLeader); zero values mean the defaults.
+	leaderTimings leaderTimings
 }
 
 // EventChannels holds channels for bidirectional communication with the monitor.
@@ -180,7 +188,7 @@ func (d *Daemon) Start(ctx context.Context, tasksToStart map[defs.MonitorTask]de
 	}
 
 	if d.broadcastEventStreamer != nil {
-		d.handlers.Go(func() { d.handleBroadcastEvents(handlersCtx, d.broadcastEventStreamer) })
+		d.handlers.Go(func() { d.runBroadcastEvents(handlersCtx) })
 	}
 
 	d.scheduler.Start()
@@ -231,6 +239,18 @@ func (d *Daemon) Stop(ctx context.Context) error {
 		d.cancelHandlers()
 	}
 	d.handlers.Wait()
+
+	// Hand this instance's jobs over to the other instances now, rather than when the
+	// leases kept until the next tick run out. When the scheduler gave up waiting, a task may
+	// still be running: its lease is kept so no other instance runs it at the same time.
+	if d.leaseLocker != nil && err == nil {
+		releaseCtx, cancelRelease := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseTimeout)
+		releaseErr := d.leaseLocker.ReleaseAll(releaseCtx)
+		cancelRelease()
+		if releaseErr != nil {
+			d.logger.WarnContext(ctx, "Failed to release the monitor job leases", slog.Any("error", releaseErr))
+		}
+	}
 
 	// Give the subscribers until ctx is done to read the backlog. After this returns
 	// nothing sends to the subscriber channels, so their owner may close them.
@@ -319,6 +339,9 @@ func (d *Daemon) initializeTask(taskInstance tasks.TaskInterface, taskName defs.
 			ttl = 5 * time.Minute
 		}
 		d.leaseLocker.SetLeaseTTL(jobName, ttl)
+		// Keep the lease until just after the owner's next tick, so the job runs once per
+		// interval across all instances rather than once per instance (see SetLeaseHold).
+		d.leaseLocker.SetLeaseHold(jobName, leaseHold(interval))
 	}
 
 	job, err := d.scheduler.NewJob(
@@ -335,6 +358,15 @@ func (d *Daemon) initializeTask(taskInstance tasks.TaskInterface, taskName defs.
 
 	d.logger.InfoContext(context.Background(), "Starting a task", "task", taskName, "interval", interval, "start_immediately", taskConfig.StartImmediately)
 	return nil
+}
+
+// leaseHold is how long a job's lease is kept from the start of a run: one interval, up to
+// the owner's next tick, plus a margin. Without the margin the lease runs out at the very
+// moment the owner ticks, and an instance whose timer fires a few milliseconds earlier than
+// the owner's can take the job over (instances started together tick within milliseconds of
+// each other). The job still runs once, but its owner keeps changing.
+func leaseHold(interval time.Duration) time.Duration {
+	return interval + min(interval/10, maxLeaseHoldMargin)
 }
 
 func (d *Daemon) singleTaskRunner(activeTask *ActiveTask) func(ctx context.Context) {

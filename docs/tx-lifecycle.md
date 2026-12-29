@@ -127,7 +127,7 @@ means the row is left for `send_waiting` to pick up.
 | **D1** | New tip | `ProcessNewTip`: records the block and the time it was first seen (newest `proof_check_after_blocks` blocks, key-value store). No polling. | — | — |
 | **D2** | Reorg (orphaned block hashes) | `HandleReorg` → `InvalidateMerkleProofsByBlockHash` | KnownTx `reorg`, proof cleared, `attempts=0`. Tx stays `completed`. No event. On error: logged only. | Re-proved by E1, or by C2 once the proof wait (restarted by the reorg) is over, and after `reorg.age_seconds` in delayed mode |
 
-#### Arcade SSE event (monitor goroutine, 8 apply workers)
+#### Arcade SSE event (monitor goroutine, 8 apply workers; with the GORM lease locker only one instance consumes the stream)
 
 | ID | Trigger | Sequence | Writes | Hands off |
 |---|---|---|---|---|
@@ -137,7 +137,7 @@ means the row is left for `send_waiting` to pick up.
 
 | ID | Trigger | Sequence | Writes | Hands off |
 |---|---|---|---|---|
-| **F1** | Start the services and the daemon | Start broadcaster workers → open SSE at the saved cursor → subscribe to tips and reorgs → schedule timers | — | Arms B1, C1–C5, D1–D2, E1. C1 runs at once and recovers the in-memory queue lost at shutdown. Reorgs that happened while the process was down are not replayed. |
+| **F1** | Start the services and the daemon | Start broadcaster workers → open SSE at the saved cursor → subscribe to tips and reorgs → schedule timers | — | Arms B1, C1–C5, D1–D2, E1. C1 runs at once and recovers the in-memory queue lost at shutdown. With the GORM lease locker, after a crash (no `Stop`) C1 and the SSE stream first wait for the leases the crashed process left behind: C1 until a later tick (normally the next, 5 min), the stream up to about 40 s. Reorgs that happened while the process was down are not replayed. |
 
 <br>
 

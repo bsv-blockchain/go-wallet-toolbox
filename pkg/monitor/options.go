@@ -69,7 +69,9 @@ func WithProvenTxChannel(ch chan<- wdk.CurrentTxStatus) func(*DaemonEventOptions
 // (e.g. Arcade SSE RECEIVED, SEEN_ON_NETWORK, MINED, IMMUTABLE, REJECTED), mapped to
 // StandardizedTxStatus by BroadcastStatusEvent.StandardizedStatus. One event is published
 // for every stream event concerning a transaction known to the storage, whether or not it
-// changed the stored state. It requires WithBroadcastEventStream.
+// changed the stored state. It requires WithBroadcastEventStream. With
+// NewDaemonWithGORMLocker only the instance that consumes the stream publishes them, so
+// with several instances on one database, read the channel of every instance.
 //
 // The channel has the same element type as WithBroadcastedTxChannel and
 // WithProvenTxChannel, so one channel can be passed to all of them; the events then arrive
@@ -110,7 +112,9 @@ func WithTipChannel(ch <-chan *chaintracks.BlockHeader) func(*DaemonEventOptions
 // are consumed by the monitor daemon.  When set, Daemon.Start launches a
 // dedicated goroutine that reads events and calls
 // MonitoredStorage.ProcessExternalTxStatusUpdate, persisting a replay cursor
-// in the key-value store so the stream can be resumed after a restart.
+// in the key-value store so the stream can be resumed after a restart.  With
+// NewDaemonWithGORMLocker only one of the instances sharing the database
+// consumes the stream at a time.
 func WithBroadcastEventStream(streamer BroadcastEventStreamer) DaemonEventOption {
 	return func(o *DaemonEventOptions) {
 		o.broadcastEventStreamer = streamer
