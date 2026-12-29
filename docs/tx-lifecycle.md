@@ -127,7 +127,7 @@ means the row is left for `send_waiting` to pick up.
 | **D1** | New tip | `ProcessNewTip`: records the block and the time it was first seen (newest `proof_check_after_blocks` blocks, key-value store). No polling. | — | — |
 | **D2** | Reorg (orphaned block hashes) | `HandleReorg` → `InvalidateMerkleProofsByBlockHash` | KnownTx `reorg`, proof cleared, `attempts=0`. Tx stays `completed`. No event. On error: logged only. | Re-proved by E1, or by C2 once the proof wait (restarted by the reorg) is over, and after `reorg.age_seconds` in delayed mode |
 
-#### Arcade SSE event (monitor goroutine, 8 apply workers)
+#### Arcade SSE event (monitor goroutine, 8 apply workers; with the GORM lease locker only one instance consumes the stream)
 
 | ID | Trigger | Sequence | Writes | Hands off |
 |---|---|---|---|---|
