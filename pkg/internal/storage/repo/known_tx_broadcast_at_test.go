@@ -1,12 +1,14 @@
 package repo_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-softwarelab/common/pkg/to"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/database/models"
 	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/internal/storage/dbretry"
@@ -201,4 +203,90 @@ func TestFindKnownTxIDsReadyForStatusSyncKeyset(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{tiedHi, newest}, txIDsOf(rows))
 	})
+}
+
+func TestFindKnownTxIDsReadyForStatusSyncMergesStatuses(t *testing.T) {
+	// given: due txs in several statuses with interleaved ages, and two that are not due
+	db, cleanup := dbfixtures.TestDatabase(t)
+	defer cleanup()
+
+	repos := repo.NewSQLRepositories(db.DB, dbretry.NoRetry())
+
+	t0 := time.Now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
+	require.NoError(t, db.DB.Create(&[]models.KnownTx{
+		{TxID: "c", Status: wdk.ProvenTxStatusUnmined, CreatedAt: t0.Add(2 * time.Minute)},
+		{TxID: "a", Status: wdk.ProvenTxStatusUnmined, CreatedAt: t0},
+		{TxID: "b", Status: wdk.ProvenTxStatusCallback, CreatedAt: t0.Add(time.Minute)},
+		{TxID: "d", Status: wdk.ProvenTxStatusUnsent, WasBroadcast: true, CreatedAt: t0.Add(2 * time.Minute)},
+		{TxID: "e", Status: wdk.ProvenTxStatusCallback, CreatedAt: t0.Add(3 * time.Minute)},
+		{TxID: "never-broadcast", Status: wdk.ProvenTxStatusUnsent, CreatedAt: t0},
+		{TxID: "done", Status: wdk.ProvenTxStatusCompleted, CreatedAt: t0},
+	}).Error)
+	// A status given twice must not return its txs twice.
+	statuses := []wdk.ProvenTxReqStatus{wdk.ProvenTxStatusUnmined, wdk.ProvenTxStatusCallback, wdk.ProvenTxStatusUnmined}
+
+	// when: paging two at a time
+	var pages [][]string
+	var cursor *entity.KnownTxSyncCursor
+	for {
+		rows, err := repos.FindKnownTxIDsReadyForStatusSync(t.Context(), statuses, 0, nil, cursor, 2)
+		require.NoError(t, err)
+		if len(rows) == 0 {
+			break
+		}
+		page := make([]string, 0, len(rows))
+		for _, row := range rows {
+			page = append(page, row.TxID)
+		}
+		pages = append(pages, page)
+		require.LessOrEqual(t, len(pages), 3)
+		cursor = rows[len(rows)-1].CursorOf()
+	}
+
+	// then: the pages follow one order across the statuses
+	assert.Equal(t, [][]string{{"a", "b"}, {"c", "d"}, {"e"}}, pages)
+
+	// and: without a limit everything due comes back in that order
+	rows, err := repos.FindKnownTxIDsReadyForStatusSync(t.Context(), statuses, 0, nil, nil, 0)
+	require.NoError(t, err)
+	require.Len(t, rows, 5)
+	assert.Equal(t, "e", rows[4].TxID)
+}
+
+func TestFindKnownTxIDsReadyForStatusSyncReadsTheIndexInOrder(t *testing.T) {
+	// given:
+	db, cleanup := dbfixtures.TestDatabase(t)
+	defer cleanup()
+	if db.DB.Name() != "sqlite" {
+		t.Skip("reads the SQLite query plan; Postgres picks a sequential scan on a tiny table")
+	}
+
+	// and: the last query is captured (the subqueries are built through the same callback first)
+	var sql string
+	var vars []any
+	require.NoError(t, db.DB.Callback().Query().After("gorm:query").Register("test:capture", func(tx *gorm.DB) {
+		sql, vars = tx.Statement.SQL.String(), tx.Statement.Vars
+	}))
+	repos := repo.NewSQLRepositories(db.DB, dbretry.NoRetry())
+	cutoff := time.Now()
+
+	// when: a page past a cursor is read
+	_, err := repos.FindKnownTxIDsReadyForStatusSync(t.Context(),
+		[]wdk.ProvenTxReqStatus{wdk.ProvenTxStatusUnmined, wdk.ProvenTxStatusReorg}, time.Minute, &cutoff,
+		&entity.KnownTxSyncCursor{CreatedAt: cutoff.Add(-time.Hour), TxID: "a"}, 10)
+	require.NoError(t, err)
+	require.NoError(t, db.DB.Callback().Query().Remove("test:capture"))
+
+	var plan []struct{ Detail string }
+	require.NoError(t, db.DB.Raw("EXPLAIN QUERY PLAN "+sql, vars...).Scan(&plan).Error)
+
+	// then: each status is one index range starting at the cursor
+	ranges := 0
+	for _, step := range plan {
+		if strings.Contains(step.Detail, "known_txes") {
+			assert.Contains(t, step.Detail, "idx_known_txes_status_created_at_tx_id (status=? AND created_at>?)")
+			ranges++
+		}
+	}
+	assert.Equal(t, 3, ranges, "unmined, reorg and unsent: %+v", plan)
 }
