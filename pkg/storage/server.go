@@ -53,7 +53,7 @@ func (s *Server) Handler() http.Handler {
 	// The auth middleware upstream has already verified the caller's identity
 	// before the request reaches here, so RPCStorageProvider's identity checks
 	// operate on the context values set by that middleware.
-	rpcProvider := rpcserver.NewRPCStorageProvider(s.logger, s.provider)
+	rpcProvider := rpcserver.NewTypeScriptRPCStorageProvider(s.logger, s.provider)
 	rpcHandler := rpcserver.NewRPCHandler(s.logger, "storage", rpcProvider)
 	rpcHandler.Register(mux)
 

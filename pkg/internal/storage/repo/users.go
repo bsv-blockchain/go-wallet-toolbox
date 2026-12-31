@@ -221,3 +221,25 @@ func (u *Users) conditionsBySpec(spec *entity.UserReadSpecification) []gen.Condi
 
 	return conditions
 }
+
+// CompareAndSetActive fences both owner and selection in a single UPDATE.
+// The activation timestamp is significant even when resolving a conflict to self.
+func (u *Users) CompareAndSetActive(ctx context.Context, id int, identity, expected, target string) (bool, error) {
+	query := u.db.WithContext(ctx).Model(&models.User{}).Where("user_id = ?", id)
+	updates := map[string]any{"active_storage": target}
+	if u.db.Name() == "mysql" {
+		// MySQL defaults to case-insensitive comparisons and counts changed rows,
+		// not matched rows. Advance by at least one DATETIME(3) tick even if the
+		// original and new selection are identical in this millisecond.
+		query = query.Where("CAST(identity_key AS BINARY) = ? AND CAST(active_storage AS BINARY) = ?", identity, expected)
+		now := u.db.NowFunc()
+		updates["updated_at"] = gorm.Expr("GREATEST(?, COALESCE(DATE_ADD(updated_at, INTERVAL 1000 MICROSECOND), ?))", now, now)
+	} else {
+		query = query.Where("identity_key = ? AND active_storage = ?", identity, expected)
+	}
+	result := query.Updates(updates)
+	if result.Error != nil {
+		return false, fmt.Errorf("conditional primary selection: %w", result.Error)
+	}
+	return result.RowsAffected == 1, nil
+}

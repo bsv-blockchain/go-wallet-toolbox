@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -430,6 +431,12 @@ func (p *Provider) InsertCertificateAuth(ctx context.Context, auth wdk.AuthID, c
 
 // RelinquishCertificate will relinquish existing certificate
 func (p *Provider) RelinquishCertificate(ctx context.Context, auth wdk.AuthID, args wdk.RelinquishCertificateArgs) error {
+	_, err := p.RelinquishCertificateCount(ctx, auth, args)
+	return err
+}
+
+// RelinquishCertificateCount reports rows from the same update that persists the deletion.
+func (p *Provider) RelinquishCertificateCount(ctx context.Context, auth wdk.AuthID, args wdk.RelinquishCertificateArgs) (int64, error) {
 	var err error
 	ctx, span := tracing.StartTracing(ctx, "StorageProvider-RelinquishCertificate", attribute.String("SerialNumber", string(args.SerialNumber)))
 	defer func() {
@@ -437,20 +444,20 @@ func (p *Provider) RelinquishCertificate(ctx context.Context, auth wdk.AuthID, a
 	}()
 
 	if auth.UserID == nil {
-		return ErrAuthorization
+		return 0, ErrAuthorization
 	}
 
 	err = validate.RelinquishCertificateArgs(&args)
 	if err != nil {
-		return fmt.Errorf("invalid relinquishCertificate args: %w", err)
+		return 0, fmt.Errorf("invalid relinquishCertificate args: %w", err)
 	}
 
-	err = p.repo.DeleteCertificate(ctx, *auth.UserID, args)
+	count, err := p.repo.DeleteCertificate(ctx, *auth.UserID, args)
 	if err != nil {
-		return fmt.Errorf("failed to relinquish certificate: %w", err)
+		return 0, fmt.Errorf("failed to relinquish certificate: %w", err)
 	}
 
-	return nil
+	return count, nil
 }
 
 // ListCertificates will list certificates with provided args
@@ -1599,4 +1606,19 @@ func (p *Provider) SetKeyValue(ctx context.Context, key string, value []byte) er
 		return fmt.Errorf("failed to set value for key %s: %w", key, err)
 	}
 	return nil
+}
+
+// CompareAndSetActive changes only the previously observed owner's selection.
+func (p *Provider) CompareAndSetActive(ctx context.Context, auth wdk.AuthID, expected, target string) (bool, error) {
+	if auth.UserID == nil || *auth.UserID <= 0 || auth.IdentityKey == "" {
+		return false, ErrAuthorization
+	}
+	if strings.TrimSpace(expected) == "" || strings.TrimSpace(target) == "" || len(expected) > 255 || len(target) > 255 {
+		return false, fmt.Errorf("expected and target storage keys required")
+	}
+	changed, err := p.repo.CompareAndSetActive(ctx, *auth.UserID, auth.IdentityKey, expected, target)
+	if err != nil {
+		return false, fmt.Errorf("failed to change active storage: %w", err)
+	}
+	return changed, nil
 }
