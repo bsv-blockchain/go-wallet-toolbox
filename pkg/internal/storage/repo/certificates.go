@@ -42,7 +42,7 @@ func (c *Certificates) CreateCertificate(ctx context.Context, certificate *model
 	return certificate.ID, nil
 }
 
-func (c *Certificates) DeleteCertificate(ctx context.Context, userID int, args wdk.RelinquishCertificateArgs) error {
+func (c *Certificates) DeleteCertificate(ctx context.Context, userID int, args wdk.RelinquishCertificateArgs) (int64, error) {
 	var err error
 	ctx, span := tracing.StartTracing(ctx, "Repository-Certificates-DeleteCertificate", attribute.String("SerialNumber", string(args.SerialNumber)), attribute.Int("UserID", userID))
 	defer func() {
@@ -63,13 +63,13 @@ func (c *Certificates) DeleteCertificate(ctx context.Context, userID int, args w
 			"deleted_at": now,
 		})
 	if tx.Error != nil {
-		return fmt.Errorf("failed to delete certificate model: %w", tx.Error)
+		return 0, fmt.Errorf("failed to delete certificate model: %w", tx.Error)
 	}
 	if tx.RowsAffected == 0 {
-		return fmt.Errorf("failed to delete certificate model: certificate not found")
+		return 0, fmt.Errorf("failed to delete certificate model: certificate not found")
 	}
 
-	return nil
+	return tx.RowsAffected, nil
 }
 
 func mapCertifierModelToEntity(model *models.Certificate) *entity.Certificate {
